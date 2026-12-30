@@ -7,6 +7,8 @@ pub mod interchange;
 pub mod search;
 pub mod shortcuts;
 
+pub use interchange::{ChartKind, ChartSpec};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
