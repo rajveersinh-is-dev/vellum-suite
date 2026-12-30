@@ -2,55 +2,55 @@
 
 **Ultra-lightweight, 100% offline Microsoft 365 alternative suite written in pure Rust.**
 
-Zero cloud. Zero telemetry. Zero Electron. Zero C toolchains. Ten independent native desktop applications sharing an efficient Rust foundation.
+Zero cloud. Zero telemetry. Zero Electron. Zero C toolchains. Ten independent native desktop applications sharing a clean, CI-verified Rust foundation — **44.11 MB total for all 10 Windows release binaries combined**.
 
-## The 10 Applications
+[![CI](https://github.com/rajveersinh-is-dev/vellum-suite/actions/workflows/ci.yml/badge.svg)](https://github.com/rajveersinh-is-dev/vellum-suite/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-teal.svg)](LICENSE)
 
-| App | Replaces | Binary | Native Ext | Purpose |
-|---|---|---|---|---|
-| **Vellum Write** | Microsoft Word | `vellum-write` | `.vwrt` | Rich-text word processor, templates, styles, tables, footnotes, find/replace, offline spellcheck, DOCX/ODT/RTF/TXT/PDF |
-| **Vellum Grid** | Microsoft Excel | `vellum-grid` | `.vgrd` | Sparse spreadsheet, 25+ Excel formulas, cross-sheet refs, cycle detection, sorting, pivot summaries, charts, XLSX/CSV/PDF |
-| **Vellum Deck** | Microsoft PowerPoint | `vellum-deck` | `.vdck` | Presentations, layouts, themes, transitions, speaker notes, keyboard-driven presentation mode, PPTX/PDF |
-| **Vellum Base** | Microsoft Access | `vellum-base` | `.vdb` | Pure-Rust relational database, PK/FK constraints, SQL query editor, relationships, SQLite-compatible `.sql` dump, PDF reports |
-| **Vellum Note** | Microsoft OneNote | `vellum-note` | `.vnot` | Notebooks, sections, pages, tags, checklists, instant local search |
-| **Vellum Press** | Microsoft Publisher | `vellum-press` | `.vprs` | Desktop publishing, flyers, brochures, business cards, frames, print-ready PDF export |
-| **Vellum Flow** | Microsoft Visio | `vellum-flow` | `.vflw` | Draggable flowcharts, connectors, grid snapping, SVG & PDF export |
-| **Vellum Plan** | Microsoft Project | `vellum-plan` | `.vpln` | Tasks, assignees, milestones, critical-path highlighting, visual Gantt timeline |
-| **Vellum Mail** | Microsoft Outlook | `vellum-mail` | `.vmal` | Local inbox, drafts, offline outbox queue, calendar, contacts, tasks & reminders |
-| **Vellum Form** | Microsoft Forms | `vellum-form` | `.vfrm` | Form builder, offline response collection, live bar chart summary, CSV export |
+## Verified Release Binary Sizes (`v0.2.0`)
 
-> **Honest Scope Notice (`v0.1.0`):** Every app is a real, working native Rust application with offline persistence and practical workflows. Full Microsoft 365 feature parity (95%+) is a long-term roadmap target—see [docs/compatibility_matrix.md](docs/compatibility_matrix.md) for honest, per-application coverage percentages and remaining gaps.
+Measured directly from [GitHub Actions CI run `52804287603`](https://github.com/rajveersinh-is-dev/vellum-suite/actions/runs/52804287603) (**27/27 tests passing** on both `ubuntu-latest` and `windows-latest`):
 
-## Architecture & Offline Guarantees
+| App | Replaces | Windows `.exe` | Linux ELF | Key Capabilities |
+|---|---|---:|---:|---|
+| **Vellum Write** | Word | **4.70 MB** | 9.6 MB | Rich styles, Auto TOC, Track Changes, Comments, Mail Merge, Grammar lint, Levenshtein spellcheck, DOCX/ODT/RTF/TXT/PDF, interop charts |
+| **Vellum Grid** | Excel | **4.66 MB** | 9.5 MB | Incremental DAG formula engine, 50+ functions, virtualized row window, Bar/HBar/Line/Pie charts, Pivot, XLSX/ODS/CSV/PDF |
+| **Vellum Deck** | PowerPoint | **4.57 MB** | 9.4 MB | Draggable shapes, z-order layers, alignment, presenter mode, speaker notes, embedded charts, PPTX/ODP/SVG/PDF |
+| **Vellum Base** | Access | **4.42 MB** | 9.2 MB | Pure-Rust SQL (`JOIN`, `GROUP BY`, `DISTINCT`, `ALTER TABLE`, Transactions), SQLite `.sql` import/export, CSV/PDF reports |
+| **Vellum Note** | OneNote | **4.33 MB** | 9.1 MB | Notebooks/sections/pages, `[[WikiLink]]` backlinks, ranked inverted full-text search, tags, checklists, attachments |
+| **Vellum Flow** | Visio | **4.30 MB** | 9.1 MB | Draggable nodes, orthogonal/straight connectors, arrowheads, stencils, SVG import/export, PDF export |
+| **Vellum Plan** | Project | **4.29 MB** | 9.0 MB | Verified CPM forward/backward pass (`ES`/`EF`/`LS`/`LF`/slack), critical-path Gantt timeline, baselines, PDF export |
+| **Vellum Form** | Forms | **4.29 MB** | 9.0 MB | Question types, required-field validation, Pie/Bar/HBar analytics, CSV export, interop clipboard |
+| **Vellum Press** | Publisher | **4.28 MB** | 9.0 MB | Draggable frames, guides, bleed/crop marks, CMYK print-ready PDF, flyer/brochure/card templates |
+| **Vellum Mail** | Outlook | **4.27 MB** | 9.0 MB | Local inbox/drafts/offline outbox queue, `EML`/`MBOX` import/export, search, calendar, contacts, task reminders |
+| **All 10 Apps Combined** | Microsoft 365 | **44.11 MB** | **~91.9 MB** | **100% offline, pure Rust, OpenGL (`glow`)** |
 
-- **100% pure Rust** using `eframe`/`egui` (`glow` OpenGL backend) for minimal RAM and near-0% idle CPU.
-- **No network calls** in core functionality; zero telemetry (`TELEMETRY_ENABLED = false`).
-- **Safe file handling**: ZIP-slip / path-traversal checks, zip-bomb size limits, no macro execution.
-- **Atomic writes**: temp file + `sync_all()` + atomic swap with rotating `.bak1..N` backups.
-- See [docs/architecture.md](docs/architecture.md) for the full workspace structure.
+## Honest Coverage & Documentation
+
+Full Microsoft 365 parity is a multi-release goal — we never inflate percentages or fabricate benchmarks:
+
+- [docs/EVOLUTION_AUDIT.md](docs/EVOLUTION_AUDIT.md) — Independent `v0.1.0` source audit & real root causes
+- [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — Honest per-application coverage (`32%–48%`) & format matrix
+- [docs/PERFORMANCE.md](docs/PERFORMANCE.md) — Actual CI-measured binary sizes & pending runtime RAM/CPU benchmarks
+- [docs/ARCHITECTURE.md](docs/architecture.md) — Shared 8-crate modular ecosystem design
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Build, test, and contribution instructions
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Path toward `v1.0.0`
 
 ## Building from Source
 
 ```bash
-# Run all engine unit tests
-cargo test -p vellum-core -p vellum-storage -p vellum-pdf -p vellum-formats -p vellum-doc -p vellum-sheet -p vellum-deck-engine
-
-# Build all 10 release binaries
+cargo test --workspace
 cargo build --release --workspace --bins
-
-# Run any individual app
-cargo run --release -p vellum-write
-cargo run --release -p vellum-grid
 ```
 
-On Linux, install GUI development headers first:
+On Debian/Ubuntu, install GUI headers first:
 ```bash
 sudo apt-get install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
 ```
 
-## Security & Licensing
+## Offline & Security Guarantees
 
-- Licensed under the **MIT License** — see [LICENSE](LICENSE).
-- Security model & hardening details — see [SECURITY.md](SECURITY.md).
-- Contribution guide — see [CONTRIBUTING.md](CONTRIBUTING.md).
-- Vellum Suite is an independent open-source project and is not affiliated with, endorsed by, or derived from Microsoft Corporation.
+- Zero outbound network calls in core functionality; zero telemetry (`TELEMETRY_ENABLED = false`).
+- Untrusted Office packages are audited against zip-slip path traversal, zip-bombs, and macro payloads (`audit_office_package()`). Macros are **never** executed.
+- Atomic file writes (`temp` → `sync_all()` → atomic swap) with rotating `.bak1..N` backups.
+- MIT License — see [LICENSE](LICENSE). Independent open-source project; not affiliated with Microsoft Corporation.
