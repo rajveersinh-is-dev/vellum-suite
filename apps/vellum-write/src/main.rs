@@ -1,15 +1,20 @@
-//! Vellum Write — Ultra-lightweight, fully offline Word processor.
+//! Vellum Write — Offline Word Processor with rich styles, TOC, track changes,
+//! comments, grammar lint, Levenshtein spellcheck, mail merge, interop charts,
+//! Command Palette (Ctrl+K), and DOCX/ODT/RTF/TXT/PDF conversion.
 
 use eframe::egui;
 use std::path::PathBuf;
-use vellum_core::{ColorRgba, HistoryStack, PageOrientation, PageSize, SuitePreferences};
+use vellum_core::{
+    ColorRgba, HistoryStack, PageOrientation, PageSize, SuitePreferences,
+    interchange::{InterchangeEnvelope, VellumPayload},
+};
 use vellum_doc::{
     DocBlock, DocImage, DocTable, Document, Paragraph, ParagraphStyle, SpellChecker, TextAlign,
 };
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
-    apply_vellum_theme, draw_app_header, draw_status_bar, pick_open_file, pick_save_file,
-    run_vellum_app,
+    apply_vellum_theme, draw_app_header, draw_chart, draw_command_palette, draw_status_bar,
+    pick_open_file, pick_save_file, run_vellum_app,
 };
 
 struct WriteApp {
@@ -22,11 +27,14 @@ struct WriteApp {
     selected_block: usize,
     find_query: String,
     replace_text: String,
-    show_find: bool,
-    show_spell: bool,
-    show_layout: bool,
+    inspector_tab: u8, // 0=closed, 1=Find, 2=Spell/Grammar, 3=TOC, 4=Comments/Revs, 5=Layout, 6=MailMerge
     spell: SpellChecker,
     new_footnote: String,
+    new_comment: String,
+    merge_name: String,
+    merge_project: String,
+    palette_open: bool,
+    palette_query: String,
 }
 
 impl WriteApp {
@@ -39,16 +47,19 @@ impl WriteApp {
             history: HistoryStack::new(64),
             path: None,
             dirty: false,
-            status: "Ready (offline)".into(),
+            status: "Ready (offline) — Press Ctrl+K for Command Palette".into(),
             prefs,
             selected_block: 0,
             find_query: String::new(),
             replace_text: String::new(),
-            show_find: false,
-            show_spell: false,
-            show_layout: false,
+            inspector_tab: 0,
             spell: SpellChecker::new(),
             new_footnote: String::new(),
+            new_comment: String::new(),
+            merge_name: "Asha Rao".into(),
+            merge_project: "Vellum Suite".into(),
+            palette_open: false,
+            palette_query: String::new(),
         }
     }
 
@@ -152,6 +163,33 @@ impl WriteApp {
             }
         }
     }
+
+    fn paste_interop(&mut self) {
+        match InterchangeEnvelope::load_local() {
+            Ok(env) => {
+                self.snapshot();
+                match env.payload {
+                    VellumPayload::Chart(spec) => {
+                        self.doc.blocks.push(DocBlock::Chart(spec));
+                        self.status = format!("Embedded chart from Vellum {}", env.source_app);
+                    }
+                    VellumPayload::Table(tbl) => {
+                        let mut rows = vec![tbl.headers];
+                        rows.extend(tbl.rows);
+                        self.doc.blocks.push(DocBlock::Table(DocTable {
+                            rows,
+                            header_row: true,
+                        }));
+                        self.status = format!("Embedded table from Vellum {}", env.source_app);
+                    }
+                    _ => {
+                        self.status = "Shared clipboard does not hold a Chart or Table".into();
+                    }
+                }
+            }
+            Err(e) => self.status = format!("Interop paste: {e}"),
+        }
+    }
 }
 
 impl eframe::App for WriteApp {
@@ -159,7 +197,34 @@ impl eframe::App for WriteApp {
         let accent = ColorRgba::rgb(37, 99, 235);
         let ctx = ui.ctx().clone();
 
-        // Top menu & header bar
+        let cmds = [
+            ("Save Document", "Ctrl+S"),
+            ("Open Document", "Ctrl+O"),
+            ("Export PDF", "Ctrl+Shift+P"),
+            ("Export DOCX", ""),
+            ("Insert Chart from Vellum Clipboard", ""),
+            ("Show Table of Contents", ""),
+            ("Show Spell & Grammar Check", ""),
+            ("Show Comments & Track Changes", ""),
+            ("Show Mail Merge", ""),
+        ];
+        if let Some(idx) =
+            draw_command_palette(&ctx, &mut self.palette_open, &mut self.palette_query, &cmds)
+        {
+            match idx {
+                0 => self.save_native(false),
+                1 => self.open_any(),
+                2 => self.export_format("pdf"),
+                3 => self.export_format("docx"),
+                4 => self.paste_interop(),
+                5 => self.inspector_tab = 3,
+                6 => self.inspector_tab = 2,
+                7 => self.inspector_tab = 4,
+                8 => self.inspector_tab = 6,
+                _ => {}
+            }
+        }
+
         egui::Panel::top("write_top").show_inside(ui, |ui| {
             if draw_app_header(
                 ui,
@@ -183,7 +248,7 @@ impl eframe::App for WriteApp {
                     ui.menu_button("Templates", |ui| {
                         for (id, label) in [
                             ("report", "Executive Report"),
-                            ("letter", "Business Letter"),
+                            ("letter", "Business Letter (Merge)"),
                             ("resume", "Resume"),
                             ("meeting", "Meeting Notes"),
                         ] {
@@ -268,7 +333,6 @@ impl eframe::App for WriteApp {
                         "List item",
                         ParagraphStyle::BulletItem,
                     )));
-                    self.selected_block = self.doc.blocks.len() - 1;
                 }
                 if ui.button("+ Table").clicked() {
                     self.snapshot();
@@ -289,17 +353,46 @@ impl eframe::App for WriteApp {
                         height_pt: 120.0,
                     }));
                 }
+                if ui.button("+ Paste Interop").clicked() {
+                    self.paste_interop();
+                }
                 if ui.button("+ Page Break").clicked() {
                     self.snapshot();
                     self.doc.blocks.push(DocBlock::PageBreak);
                 }
                 ui.separator();
-                ui.toggle_value(&mut self.show_find, "Find");
-                ui.toggle_value(&mut self.show_spell, "Spellcheck");
-                ui.toggle_value(&mut self.show_layout, "Page Layout");
+                ui.selectable_value(
+                    &mut self.inspector_tab,
+                    if self.inspector_tab == 1 { 0 } else { 1 },
+                    "Find",
+                );
+                ui.selectable_value(
+                    &mut self.inspector_tab,
+                    if self.inspector_tab == 2 { 0 } else { 2 },
+                    "Lint",
+                );
+                ui.selectable_value(
+                    &mut self.inspector_tab,
+                    if self.inspector_tab == 3 { 0 } else { 3 },
+                    "TOC",
+                );
+                ui.selectable_value(
+                    &mut self.inspector_tab,
+                    if self.inspector_tab == 4 { 0 } else { 4 },
+                    "Review",
+                );
+                ui.selectable_value(
+                    &mut self.inspector_tab,
+                    if self.inspector_tab == 5 { 0 } else { 5 },
+                    "Layout",
+                );
+                ui.selectable_value(
+                    &mut self.inspector_tab,
+                    if self.inspector_tab == 6 { 0 } else { 6 },
+                    "Merge",
+                );
             });
 
-            // Formatting toolbar for active paragraph
             if let Some(DocBlock::Paragraph(p)) = self.doc.blocks.get_mut(self.selected_block) {
                 ui.horizontal_wrapped(|ui| {
                     egui::ComboBox::from_id_salt("para_style")
@@ -325,39 +418,42 @@ impl eframe::App for WriteApp {
                     ui.selectable_value(&mut p.align, TextAlign::Center, "C");
                     ui.selectable_value(&mut p.align, TextAlign::Right, "R");
                     ui.selectable_value(&mut p.align, TextAlign::Justify, "J");
+                    ui.separator();
+                    ui.checkbox(&mut self.doc.track_changes, "Track Changes");
                 });
             }
         });
 
-        // Bottom status bar
         let stats = self.doc.stats();
         egui::Panel::bottom("write_bottom").show_inside(ui, |ui| {
             draw_status_bar(
                 ui,
                 &self.status,
                 &format!(
-                    "{} words | {} chars | {} paras | ~{} page(s) | ~{} min read",
+                    "{} words | {} chars | {} comments | {} revs | ~{}p | ~{}m read",
                     stats.words,
                     stats.characters,
-                    stats.paragraphs,
+                    self.doc.comments.len(),
+                    self.doc.revisions.len(),
                     stats.estimated_pages,
                     stats.reading_time_minutes
                 ),
             );
         });
 
-        // Optional Find/Replace or Spellcheck or Layout side panel
-        if self.show_find || self.show_spell || self.show_layout {
+        if self.inspector_tab != 0 {
             egui::Panel::right("write_inspector")
-                .default_width(260.0)
-                .show_inside(ui, |ui| {
-                    if self.show_find {
+                .default_width(275.0)
+                .show_inside(ui, |ui| match self.inspector_tab {
+                    1 => {
                         ui.heading("Find & Replace");
                         ui.text_edit_singleline(&mut self.find_query);
                         ui.label("Replace with:");
                         ui.text_edit_singleline(&mut self.replace_text);
-                        let hits = self.doc.find(&self.find_query, false).len();
-                        ui.small(format!("{hits} match(es)"));
+                        ui.small(format!(
+                            "{} match(es)",
+                            self.doc.find(&self.find_query, false).len()
+                        ));
                         if ui.button("Replace All").clicked() {
                             self.snapshot();
                             let n =
@@ -365,34 +461,111 @@ impl eframe::App for WriteApp {
                                     .replace_all(&self.find_query, &self.replace_text, false);
                             self.status = format!("Replaced {n} occurrence(s)");
                         }
-                        ui.separator();
                     }
-                    if self.show_spell {
-                        ui.heading("Offline Spellcheck");
-                        let mut issues = Vec::new();
+                    2 => {
+                        ui.heading("Spell & Grammar Lint");
+                        let mut bad = Vec::new();
                         for b in &self.doc.blocks {
                             if let DocBlock::Paragraph(p) = b {
                                 for w in self.spell.find_misspelled(&p.text) {
-                                    issues.push(w.to_string());
+                                    bad.push((w.to_string(), self.spell.suggestions(w, 3)));
                                 }
                             }
                         }
-                        if issues.is_empty() {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(22, 163, 74),
-                                "No spelling issues found.",
-                            );
+                        if bad.is_empty() {
+                            ui.colored_label(egui::Color32::from_rgb(22, 163, 74), "Spelling OK");
                         } else {
-                            ui.small(format!("{} flagged word(s):", issues.len()));
-                            for w in issues.iter().take(20) {
-                                ui.label(format!("• {w}"));
+                            for (w, sug) in bad.iter().take(15) {
+                                ui.label(format!("• {w} -> {}", sug.join(", ")));
                             }
                         }
                         ui.separator();
+                        ui.strong("Grammar / Style");
+                        let issues = self.doc.lint_grammar();
+                        if issues.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(22, 163, 74),
+                                "No style issues",
+                            );
+                        } else {
+                            for g in issues.iter().take(12) {
+                                ui.small(format!(
+                                    "#{} [{}] {}",
+                                    g.block_index + 1,
+                                    g.kind,
+                                    g.message
+                                ));
+                            }
+                        }
                     }
-                    if self.show_layout {
+                    3 => {
+                        ui.heading("Table of Contents");
+                        for entry in self.doc.generate_toc() {
+                            let indent = "  ".repeat(entry.level.saturating_sub(1) as usize);
+                            if ui
+                                .selectable_label(
+                                    entry.block_index == self.selected_block,
+                                    format!(
+                                        "{indent}{}  (p.{})",
+                                        entry.title, entry.estimated_page
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.selected_block = entry.block_index;
+                            }
+                        }
+                    }
+                    4 => {
+                        ui.heading("Comments & Revisions");
+                        ui.horizontal(|ui| {
+                            ui.text_edit_singleline(&mut self.new_comment);
+                            if ui.button("Add").clicked() && !self.new_comment.trim().is_empty() {
+                                self.doc.add_comment(
+                                    self.selected_block,
+                                    std::mem::take(&mut self.new_comment),
+                                );
+                                self.dirty = true;
+                            }
+                        });
+                        for c in &mut self.doc.comments {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(
+                                    &mut c.resolved,
+                                    format!("#{} {}", c.block_index + 1, c.text),
+                                );
+                            });
+                        }
+                        ui.separator();
+                        ui.strong("Track Changes");
+                        let rev_ids: Vec<(u64, usize, String, Option<bool>)> = self
+                            .doc
+                            .revisions
+                            .iter()
+                            .map(|r| (r.id, r.block_index, r.new_text.clone(), r.accepted))
+                            .collect();
+                        for (rid, bi, txt, acc) in rev_ids {
+                            ui.small(format!(
+                                "#{}: {:?} -> {}",
+                                bi + 1,
+                                acc,
+                                txt.chars().take(24).collect::<String>()
+                            ));
+                            if acc.is_none() {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Accept").clicked() {
+                                        self.doc.accept_revision(rid);
+                                    }
+                                    if ui.small_button("Reject").clicked() {
+                                        self.doc.reject_revision(rid);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    5 => {
                         ui.heading("Page Layout");
-                        ui.label("Document Title:");
+                        ui.label("Title:");
                         ui.text_edit_singleline(&mut self.doc.title);
                         ui.label("Header:");
                         ui.text_edit_singleline(&mut self.doc.header_text);
@@ -432,17 +605,31 @@ impl eframe::App for WriteApp {
                                 self.dirty = true;
                             }
                         });
-                        for fn_item in &self.doc.footnotes {
-                            ui.small(format!("[{}] {}", fn_item.number, fn_item.text));
+                    }
+                    _ => {
+                        ui.heading("Offline Mail Merge");
+                        ui.small("Replaces {{NAME}} and {{PROJECT}} placeholders.");
+                        ui.label("NAME:");
+                        ui.text_edit_singleline(&mut self.merge_name);
+                        ui.label("PROJECT:");
+                        ui.text_edit_singleline(&mut self.merge_project);
+                        if ui.button("Apply Merge").clicked() {
+                            self.snapshot();
+                            let m = self.doc.mail_merge(&[
+                                ("NAME", &self.merge_name),
+                                ("PROJECT", &self.merge_project),
+                            ]);
+                            self.doc = m;
+                            self.status = "Mail merge applied locally".into();
                         }
                     }
                 });
         }
 
-        // Main document canvas
         egui::CentralPanel::default().show_inside(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut remove_idx = None;
+                let mut pending_revs: Vec<(usize, String, String)> = Vec::new();
                 for (idx, block) in self.doc.blocks.iter_mut().enumerate() {
                     let is_sel = idx == self.selected_block;
                     egui::Frame::group(ui.style())
@@ -469,6 +656,9 @@ impl eframe::App for WriteApp {
                                     DocBlock::Image(_) => {
                                         ui.small("Image");
                                     }
+                                    DocBlock::Chart(c) => {
+                                        ui.small(format!("Embedded Chart: {}", c.title));
+                                    }
                                     DocBlock::PageBreak => {
                                         ui.small("Page Break");
                                     }
@@ -484,6 +674,7 @@ impl eframe::App for WriteApp {
                             });
                             match block {
                                 DocBlock::Paragraph(p) => {
+                                    let old = p.text.clone();
                                     let prefix = match p.style {
                                         ParagraphStyle::BulletItem => "• ",
                                         ParagraphStyle::Quote => "│ ",
@@ -507,6 +698,9 @@ impl eframe::App for WriteApp {
                                     }
                                     if resp.inner.changed() {
                                         self.dirty = true;
+                                        if self.doc.track_changes {
+                                            pending_revs.push((idx, old, p.text.clone()));
+                                        }
                                     }
                                 }
                                 DocBlock::Table(t) => {
@@ -531,15 +725,14 @@ impl eframe::App for WriteApp {
                                         self.dirty = true;
                                     }
                                 }
+                                DocBlock::Chart(spec) => {
+                                    draw_chart(ui, spec, 160.0);
+                                }
                                 DocBlock::Image(img) => {
                                     ui.horizontal(|ui| {
                                         ui.label("Caption:");
                                         ui.text_edit_singleline(&mut img.caption);
                                     });
-                                    ui.small(format!(
-                                        "Size: {:.0}×{:.0} pt",
-                                        img.width_pt, img.height_pt
-                                    ));
                                 }
                                 DocBlock::PageBreak => {
                                     ui.separator();
@@ -548,6 +741,9 @@ impl eframe::App for WriteApp {
                             }
                         });
                     ui.add_space(4.0);
+                }
+                for (bi, old, new) in pending_revs {
+                    self.doc.record_revision(bi, old, new);
                 }
                 if let Some(i) = remove_idx {
                     if self.doc.blocks.len() > 1 {
@@ -564,7 +760,7 @@ impl eframe::App for WriteApp {
 fn main() -> eframe::Result<()> {
     run_vellum_app(
         "Vellum Write — Offline Word Processor",
-        [1100.0, 720.0],
+        [1140.0, 740.0],
         |cc| Box::new(WriteApp::new(cc)),
     )
 }

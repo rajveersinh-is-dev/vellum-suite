@@ -1,13 +1,14 @@
-//! Vellum Note — Ultra-lightweight, fully offline Note-taking app.
+//! Vellum Note — Offline Notebooks with `[[WikiLink]]` backlinks, inverted
+//! full-text search index, tags, checklists, attachments, and page templates.
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use vellum_core::{ColorRgba, SuitePreferences};
+use vellum_core::{ColorRgba, SuitePreferences, search::InvertedIndex};
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
-    apply_vellum_theme, draw_app_header, draw_status_bar, pick_open_file, pick_save_file,
-    run_vellum_app,
+    apply_vellum_theme, draw_app_header, draw_command_palette, draw_status_bar, pick_open_file,
+    pick_save_file, run_vellum_app,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +23,8 @@ struct NotePage {
     body: String,
     tags: Vec<String>,
     checklist: Vec<CheckItem>,
+    #[serde(default)]
+    attachments: Vec<String>,
     updated: String,
 }
 
@@ -37,6 +40,42 @@ struct Notebook {
     sections: Vec<Section>,
 }
 
+impl Notebook {
+    fn build_index(&self) -> (InvertedIndex, Vec<(usize, usize)>) {
+        let mut idx = InvertedIndex::new();
+        let mut map = Vec::new();
+        for (si, sec) in self.sections.iter().enumerate() {
+            for (pi, p) in sec.pages.iter().enumerate() {
+                let id = map.len();
+                let combined = format!(
+                    "{} {} {}",
+                    p.body,
+                    p.tags.join(" "),
+                    p.attachments.join(" ")
+                );
+                idx.index_document(id, &p.title, &combined);
+                map.push((si, pi));
+            }
+        }
+        (idx, map)
+    }
+
+    fn backlinks_to(&self, target_title: &str) -> Vec<(usize, usize, String)> {
+        let needle = format!("[[{}]]", target_title.to_lowercase());
+        let mut hits = Vec::new();
+        for (si, sec) in self.sections.iter().enumerate() {
+            for (pi, p) in sec.pages.iter().enumerate() {
+                if !p.title.eq_ignore_ascii_case(target_title)
+                    && p.body.to_lowercase().contains(&needle)
+                {
+                    hits.push((si, pi, p.title.clone()));
+                }
+            }
+        }
+        hits
+    }
+}
+
 struct NoteApp {
     nb: Notebook,
     path: Option<PathBuf>,
@@ -49,6 +88,8 @@ struct NoteApp {
     new_task: String,
     new_tag: String,
     new_section: String,
+    palette_open: bool,
+    palette_query: String,
 }
 
 impl NoteApp {
@@ -60,25 +101,38 @@ impl NoteApp {
             sections: vec![
                 Section {
                     name: "Quick Notes".into(),
+                    pages: vec![
+                        NotePage {
+                            title: "Welcome".into(),
+                            body: "Organize notebooks, sections, pages, checklists, tags, and [[Ideas]] completely offline with instant ranked search.".into(),
+                            tags: vec!["welcome".into(), "offline".into()],
+                            checklist: vec![
+                                CheckItem { done: true, text: "Zero cloud required".into() },
+                                CheckItem { done: false, text: "Link notes with [[Page Title]]".into() },
+                            ],
+                            attachments: vec![],
+                            updated: vellum_core::now_iso(),
+                        },
+                    ],
+                },
+                Section {
+                    name: "Projects".into(),
                     pages: vec![NotePage {
-                        title: "Welcome to Vellum Note".into(),
-                        body: "Organize notebooks, sections, pages, checklists, and tags completely offline.".into(),
-                        tags: vec!["welcome".into(), "offline".into()],
-                        checklist: vec![
-                            CheckItem { done: true, text: "Zero cloud required".into() },
-                            CheckItem { done: false, text: "Add your first project note".into() },
-                        ],
+                        title: "Ideas".into(),
+                        body: "Linked from [[Welcome]]. Add roadmap thoughts here.".into(),
+                        tags: vec!["roadmap".into()],
+                        checklist: vec![],
+                        attachments: vec![],
                         updated: vellum_core::now_iso(),
                     }],
                 },
-                Section { name: "Projects".into(), pages: vec![NotePage { title: "Ideas".into(), body: "Brainstorm here...".into(), tags: vec![], checklist: vec![], updated: vellum_core::now_iso() }] },
             ],
         };
         Self {
             nb,
             path: None,
             dirty: false,
-            status: "Ready (offline)".into(),
+            status: "Ready (offline inverted index active)".into(),
             prefs,
             sel_sec: 0,
             sel_page: 0,
@@ -86,6 +140,8 @@ impl NoteApp {
             new_task: String::new(),
             new_tag: String::new(),
             new_section: String::new(),
+            palette_open: false,
+            palette_query: String::new(),
         }
     }
 }
@@ -94,6 +150,64 @@ impl eframe::App for NoteApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let accent = ColorRgba::rgb(124, 58, 237);
         let ctx = ui.ctx().clone();
+
+        let cmds = [
+            ("New Blank Page", ""),
+            ("New Meeting Template Page", ""),
+            ("Attach Local File Reference", ""),
+        ];
+        if let Some(i) =
+            draw_command_palette(&ctx, &mut self.palette_open, &mut self.palette_query, &cmds)
+        {
+            match i {
+                0 => {
+                    let sec = &mut self.nb.sections[self.sel_sec];
+                    sec.pages.push(NotePage {
+                        title: "Untitled Page".into(),
+                        body: String::new(),
+                        tags: vec![],
+                        checklist: vec![],
+                        attachments: vec![],
+                        updated: vellum_core::now_iso(),
+                    });
+                    self.sel_page = sec.pages.len() - 1;
+                    self.dirty = true;
+                }
+                1 => {
+                    let sec = &mut self.nb.sections[self.sel_sec];
+                    sec.pages.push(NotePage {
+                        title: "Meeting Note".into(),
+                        body: "Attendees:\n\nAgenda:\n- \n\nDecisions:\n- ".into(),
+                        tags: vec!["meeting".into()],
+                        checklist: vec![CheckItem {
+                            done: false,
+                            text: "Send local recap".into(),
+                        }],
+                        attachments: vec![],
+                        updated: vellum_core::now_iso(),
+                    });
+                    self.sel_page = sec.pages.len() - 1;
+                    self.dirty = true;
+                }
+                2 => {
+                    if let Some(p) = pick_open_file(
+                        "Any file",
+                        &["pdf", "txt", "png", "jpg", "csv", "vwrt", "vgrd"],
+                    ) {
+                        if let Some(page) = self
+                            .nb
+                            .sections
+                            .get_mut(self.sel_sec)
+                            .and_then(|s| s.pages.get_mut(self.sel_page))
+                        {
+                            page.attachments.push(p.to_string_lossy().to_string());
+                            self.dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         egui::Panel::top("note_top").show_inside(ui, |ui| {
             if draw_app_header(
@@ -136,27 +250,41 @@ impl eframe::App for NoteApp {
                 ui.label("Search:");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Filter pages/tags...")
-                        .desired_width(220.0),
+                        .hint_text("Ranked full-text search...")
+                        .desired_width(240.0),
                 );
+                if ui.small_button("Attach File").clicked() {
+                    if let Some(p) = pick_open_file("Any file", &["pdf", "txt", "png", "csv"]) {
+                        if let Some(page) = self
+                            .nb
+                            .sections
+                            .get_mut(self.sel_sec)
+                            .and_then(|s| s.pages.get_mut(self.sel_page))
+                        {
+                            page.attachments.push(p.to_string_lossy().to_string());
+                            self.dirty = true;
+                        }
+                    }
+                }
             });
         });
 
+        let (index, id_map) = self.nb.build_index();
         egui::Panel::bottom("note_bottom").show_inside(ui, |ui| {
-            let total_pages: usize = self.nb.sections.iter().map(|s| s.pages.len()).sum();
             draw_status_bar(
                 ui,
                 &self.status,
                 &format!(
-                    "{} section(s) | {} page(s)",
+                    "{} sections | {} pages | {} indexed terms",
                     self.nb.sections.len(),
-                    total_pages
+                    index.doc_count(),
+                    index.term_count()
                 ),
             );
         });
 
         egui::Panel::left("note_sections")
-            .default_width(170.0)
+            .default_width(165.0)
             .show_inside(ui, |ui| {
                 ui.heading("Sections");
                 for (i, s) in self.nb.sections.iter().enumerate() {
@@ -175,6 +303,7 @@ impl eframe::App for NoteApp {
                             body: String::new(),
                             tags: vec![],
                             checklist: vec![],
+                            attachments: vec![],
                             updated: vellum_core::now_iso(),
                         }],
                     });
@@ -185,41 +314,61 @@ impl eframe::App for NoteApp {
             });
 
         egui::Panel::left("note_pages")
-            .default_width(190.0)
+            .default_width(195.0)
             .show_inside(ui, |ui| {
-                ui.heading("Pages");
-                let q = self.search.to_lowercase();
-                let sec = &mut self.nb.sections[self.sel_sec];
-                for (pi, page) in sec.pages.iter().enumerate() {
-                    if !q.is_empty()
-                        && !page.title.to_lowercase().contains(&q)
-                        && !page.body.to_lowercase().contains(&q)
-                        && !page.tags.iter().any(|t| t.to_lowercase().contains(&q))
-                    {
-                        continue;
+                if !self.search.trim().is_empty() {
+                    ui.heading("Search Results");
+                    for hit in index.search(&self.search, 20) {
+                        if let Some(&(si, pi)) = id_map.get(hit.doc_id) {
+                            if ui
+                                .selectable_label(
+                                    si == self.sel_sec && pi == self.sel_page,
+                                    format!("{} ({:.1})", hit.title, hit.score),
+                                )
+                                .clicked()
+                            {
+                                self.sel_sec = si;
+                                self.sel_page = pi;
+                            }
+                        }
                     }
-                    if ui
-                        .selectable_label(pi == self.sel_page, &page.title)
-                        .clicked()
-                    {
-                        self.sel_page = pi;
+                } else {
+                    ui.heading("Pages");
+                    let sec = &mut self.nb.sections[self.sel_sec];
+                    for (pi, page) in sec.pages.iter().enumerate() {
+                        if ui
+                            .selectable_label(pi == self.sel_page, &page.title)
+                            .clicked()
+                        {
+                            self.sel_page = pi;
+                        }
                     }
-                }
-                ui.separator();
-                if ui.small_button("+ Page").clicked() {
-                    sec.pages.push(NotePage {
-                        title: "Untitled Page".into(),
-                        body: String::new(),
-                        tags: vec![],
-                        checklist: vec![],
-                        updated: vellum_core::now_iso(),
-                    });
-                    self.sel_page = sec.pages.len() - 1;
-                    self.dirty = true;
+                    ui.separator();
+                    if ui.small_button("+ Page").clicked() {
+                        sec.pages.push(NotePage {
+                            title: "Untitled Page".into(),
+                            body: String::new(),
+                            tags: vec![],
+                            checklist: vec![],
+                            attachments: vec![],
+                            updated: vellum_core::now_iso(),
+                        });
+                        self.sel_page = sec.pages.len() - 1;
+                        self.dirty = true;
+                    }
                 }
             });
 
         egui::CentralPanel::default().show_inside(ui, |ui| {
+            let cur_title = self
+                .nb
+                .sections
+                .get(self.sel_sec)
+                .and_then(|s| s.pages.get(self.sel_page))
+                .map(|p| p.title.clone())
+                .unwrap_or_default();
+            let backlinks = self.nb.backlinks_to(&cur_title);
+
             if let Some(page) = self
                 .nb
                 .sections
@@ -255,7 +404,7 @@ impl eframe::App for NoteApp {
                 if ui
                     .add(
                         egui::TextEdit::multiline(&mut page.body)
-                            .desired_rows(12)
+                            .desired_rows(11)
                             .desired_width(f32::INFINITY),
                     )
                     .changed()
@@ -283,13 +432,30 @@ impl eframe::App for NoteApp {
                         self.dirty = true;
                     }
                 });
+                if !page.attachments.is_empty() {
+                    ui.separator();
+                    ui.strong("Attachments (local refs)");
+                    for a in &page.attachments {
+                        ui.small(a);
+                    }
+                }
+            }
+            if !backlinks.is_empty() {
+                ui.separator();
+                ui.strong("Backlinks");
+                for (si, pi, title) in backlinks {
+                    if ui.link(format!("<- {title}")).clicked() {
+                        self.sel_sec = si;
+                        self.sel_page = pi;
+                    }
+                }
             }
         });
     }
 }
 
 fn main() -> eframe::Result<()> {
-    run_vellum_app("Vellum Note — Offline Notebooks", [1080.0, 680.0], |cc| {
+    run_vellum_app("Vellum Note — Offline Notebooks", [1100.0, 700.0], |cc| {
         Box::new(NoteApp::new(cc))
     })
 }

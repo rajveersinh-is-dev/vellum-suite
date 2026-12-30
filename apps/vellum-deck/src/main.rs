@@ -1,15 +1,20 @@
-//! Vellum Deck — Ultra-lightweight, fully offline Presentation application.
+//! Vellum Deck — Offline Presentation Editor with draggable slide elements,
+//! z-order layers, embedded charts/tables from Vellum interop clipboard,
+//! Command Palette (Ctrl+K), presenter mode, and PPTX/ODP/SVG/PDF export.
 
 use eframe::egui;
 use std::path::PathBuf;
-use vellum_core::{ColorRgba, HistoryStack, SuitePreferences};
+use vellum_core::{
+    ColorRgba, HistoryStack, SuitePreferences,
+    interchange::{InterchangeEnvelope, VellumPayload},
+};
 use vellum_deck_engine::{
     DeckTheme, Presentation, ShapeKind, SlideElement, SlideLayout, TransitionKind,
 };
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
-    apply_vellum_theme, draw_app_header, draw_status_bar, pick_open_file, pick_save_file,
-    run_vellum_app, to_egui_color,
+    apply_vellum_theme, draw_app_header, draw_chart, draw_command_palette, draw_status_bar,
+    pick_open_file, pick_save_file, run_vellum_app, to_egui_color,
 };
 
 struct DeckApp {
@@ -21,6 +26,9 @@ struct DeckApp {
     prefs: SuitePreferences,
     present_mode: bool,
     new_bullet: String,
+    sel_el: Option<usize>,
+    palette_open: bool,
+    palette_query: String,
 }
 
 impl DeckApp {
@@ -33,10 +41,37 @@ impl DeckApp {
             history: HistoryStack::new(64),
             path: None,
             dirty: false,
-            status: "Ready (offline)".into(),
+            status: "Ready (offline) — Drag shapes or paste Grid charts".into(),
             prefs,
             present_mode: false,
             new_bullet: String::new(),
+            sel_el: None,
+            palette_open: false,
+            palette_query: String::new(),
+        }
+    }
+
+    fn paste_interop(&mut self) {
+        match InterchangeEnvelope::load_local() {
+            Ok(env) => {
+                self.history.push(self.deck.clone());
+                let slide = &mut self.deck.slides[self.deck.active_slide];
+                match env.payload {
+                    VellumPayload::Chart(spec) => {
+                        slide.chart = Some(spec);
+                        self.status = format!("Embedded chart from Vellum {}", env.source_app);
+                    }
+                    VellumPayload::Table(tbl) => {
+                        let mut rows = vec![tbl.headers];
+                        rows.extend(tbl.rows);
+                        slide.table = Some(rows);
+                        self.status = format!("Embedded table from Vellum {}", env.source_app);
+                    }
+                    _ => self.status = "Clipboard does not hold a Chart or Table".into(),
+                }
+                self.dirty = true;
+            }
+            Err(e) => self.status = format!("Interop paste: {e}"),
         }
     }
 
@@ -59,7 +94,7 @@ impl DeckApp {
     }
 
     fn open_any(&mut self) {
-        if let Some(p) = pick_open_file("Presentations", &["vdck", "json", "pptx"]) {
+        if let Some(p) = pick_open_file("Presentations", &["vdck", "json", "pptx", "odp"]) {
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -70,12 +105,14 @@ impl DeckApp {
                 .and_then(|s| s.to_str())
                 .unwrap_or("Deck")
                 .to_string();
-            let res = if ext == "pptx" {
-                std::fs::read(&p)
+            let res = match ext.as_str() {
+                "pptx" => std::fs::read(&p)
                     .map_err(Into::into)
-                    .and_then(|b| Presentation::import_pptx_bytes(&stem, &b))
-            } else {
-                read_json::<Presentation>(&p)
+                    .and_then(|b| Presentation::import_pptx_bytes(&stem, &b)),
+                "odp" => std::fs::read(&p)
+                    .map_err(Into::into)
+                    .and_then(|b| Presentation::import_odp_bytes(&stem, &b)),
+                _ => read_json::<Presentation>(&p),
             };
             match res {
                 Ok(d) => {
@@ -95,7 +132,6 @@ impl eframe::App for DeckApp {
         let accent = ColorRgba::rgb(217, 119, 6);
         let ctx = ui.ctx().clone();
 
-        // Keyboard navigation in presentation mode
         if self.present_mode {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.present_mode = false;
@@ -167,6 +203,51 @@ impl eframe::App for DeckApp {
             return;
         }
 
+        let cmds = [
+            ("Start Presentation", "F5"),
+            ("Paste Chart/Table from Vellum Clipboard", ""),
+            ("Export PPTX", ""),
+            ("Export ODP", ""),
+            ("Export SVG", ""),
+            ("Export PDF", ""),
+        ];
+        if let Some(i) =
+            draw_command_palette(&ctx, &mut self.palette_open, &mut self.palette_query, &cmds)
+        {
+            match i {
+                0 => self.present_mode = true,
+                1 => self.paste_interop(),
+                2 => {
+                    if let Some(p) = pick_save_file("PPTX", &["pptx"], "deck.pptx") {
+                        let _ = self
+                            .deck
+                            .export_pptx_bytes()
+                            .and_then(|b| std::fs::write(&p, b).map_err(Into::into));
+                    }
+                }
+                3 => {
+                    if let Some(p) = pick_save_file("ODP", &["odp"], "deck.odp") {
+                        let _ = self
+                            .deck
+                            .export_odp_bytes()
+                            .and_then(|b| std::fs::write(&p, b).map_err(Into::into));
+                    }
+                }
+                4 => {
+                    if let Some(p) = pick_save_file("SVG", &["svg"], "slide.svg") {
+                        let svg = self.deck.slides[self.deck.active_slide].to_svg(&self.deck.theme);
+                        let _ = std::fs::write(&p, svg);
+                    }
+                }
+                5 => {
+                    if let Some(p) = pick_save_file("PDF", &["pdf"], "deck.pdf") {
+                        let _ = self.deck.to_pdf().save(&p);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         egui::Panel::top("deck_top").show_inside(ui, |ui| {
             if draw_app_header(
                 ui,
@@ -200,14 +281,29 @@ impl eframe::App for DeckApp {
                                 .deck
                                 .export_pptx_bytes()
                                 .and_then(|b| std::fs::write(&p, b).map_err(Into::into));
-                            self.status = format!("Exported {}", p.display());
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Export ODP...").clicked() {
+                        if let Some(p) = pick_save_file("ODP", &["odp"], "deck.odp") {
+                            let _ = self
+                                .deck
+                                .export_odp_bytes()
+                                .and_then(|b| std::fs::write(&p, b).map_err(Into::into));
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Export Slide SVG...").clicked() {
+                        if let Some(p) = pick_save_file("SVG", &["svg"], "slide.svg") {
+                            let svg =
+                                self.deck.slides[self.deck.active_slide].to_svg(&self.deck.theme);
+                            let _ = std::fs::write(&p, svg);
                         }
                         ui.close();
                     }
                     if ui.button("Export PDF...").clicked() {
                         if let Some(p) = pick_save_file("PDF", &["pdf"], "deck.pdf") {
                             let _ = self.deck.to_pdf().save(&p);
-                            self.status = format!("Exported {}", p.display());
                         }
                         ui.close();
                     }
@@ -221,21 +317,36 @@ impl eframe::App for DeckApp {
                     let s = &mut self.deck.slides[self.deck.active_slide];
                     s.elements.push(SlideElement {
                         id: vellum_core::next_id(),
-                        x: self.deck.snap(120.0),
-                        y: self.deck.snap(280.0),
-                        w: 180.0,
-                        h: 64.0,
-                        text: "Callout Box".into(),
+                        x: self.deck.snap(60.0),
+                        y: self.deck.snap(160.0),
+                        w: 170.0,
+                        h: 56.0,
+                        text: "Draggable Shape".into(),
                         shape: ShapeKind::RoundedRect,
                         fill: ColorRgba::rgb(254, 243, 199),
                         stroke: accent,
                         text_color: ColorRgba::BLACK,
-                        font_size: 14.0,
+                        font_size: 13.0,
+                        group_id: None,
                     });
+                    self.sel_el = Some(s.elements.len() - 1);
                     self.dirty = true;
                 }
-                ui.separator();
-                if ui.button("Clean Theme").clicked() {
+                if ui.button("Paste Interop").clicked() {
+                    self.paste_interop();
+                }
+                if let Some(si) = self.sel_el {
+                    if ui.small_button("Front").clicked() {
+                        self.deck.slides[self.deck.active_slide].bring_to_front(si);
+                    }
+                    if ui.small_button("Back").clicked() {
+                        self.deck.slides[self.deck.active_slide].send_to_back(si);
+                    }
+                }
+                if ui.button("Align L").clicked() {
+                    self.deck.slides[self.deck.active_slide].align_elements_left(48.0);
+                }
+                if ui.button("Clean").clicked() {
                     self.deck.theme = DeckTheme::vellum_light();
                 }
                 if ui.button("Midnight").clicked() {
@@ -244,7 +355,6 @@ impl eframe::App for DeckApp {
                 if ui.button("Amber").clicked() {
                     self.deck.theme = DeckTheme::amber_studio();
                 }
-                ui.separator();
                 ui.checkbox(&mut self.deck.grid_snap, "Snap");
                 if ui.button("▶ Present").clicked() {
                     self.present_mode = true;
@@ -265,19 +375,20 @@ impl eframe::App for DeckApp {
             );
         });
 
-        // Slide sorter left panel
         egui::Panel::left("deck_slides")
             .default_width(180.0)
             .show_inside(ui, |ui| {
                 ui.heading("Slides");
                 for i in 0..self.deck.slides.len() {
-                    let title = self.deck.slides[i].title.clone();
-                    let selected = i == self.deck.active_slide;
                     if ui
-                        .selectable_label(selected, format!("{}. {}", i + 1, title))
+                        .selectable_label(
+                            i == self.deck.active_slide,
+                            format!("{}. {}", i + 1, self.deck.slides[i].title),
+                        )
                         .clicked()
                     {
                         self.deck.active_slide = i;
+                        self.sel_el = None;
                     }
                 }
                 ui.separator();
@@ -300,7 +411,6 @@ impl eframe::App for DeckApp {
                 });
             });
 
-        // Slide editor center panel
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let slide = &mut self.deck.slides[self.deck.active_slide];
             ui.horizontal(|ui| {
@@ -335,7 +445,6 @@ impl eframe::App for DeckApp {
             });
             ui.separator();
 
-            // Live slide preview frame
             let bg = to_egui_color(
                 slide
                     .background_override
@@ -344,9 +453,8 @@ impl eframe::App for DeckApp {
             egui::Frame::new()
                 .fill(bg)
                 .corner_radius(6)
-                .inner_margin(24.0)
+                .inner_margin(20.0)
                 .show(ui, |ui| {
-                    ui.set_min_height(260.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut slide.title)
                             .font(egui::FontId::proportional(24.0))
@@ -357,7 +465,6 @@ impl eframe::App for DeckApp {
                             .hint_text("Subtitle")
                             .desired_width(f32::INFINITY),
                     );
-                    ui.add_space(8.0);
                     let mut remove_b = None;
                     for (bi, b) in slide.bullets.iter_mut().enumerate() {
                         ui.horizontal(|ui| {
@@ -378,7 +485,7 @@ impl eframe::App for DeckApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.new_bullet)
                                 .hint_text("Add bullet point...")
-                                .desired_width(280.0),
+                                .desired_width(260.0),
                         );
                         if ui.small_button("+ Add").clicked() && !self.new_bullet.trim().is_empty()
                         {
@@ -386,13 +493,60 @@ impl eframe::App for DeckApp {
                             self.dirty = true;
                         }
                     });
+                    if let Some(chart) = &slide.chart {
+                        ui.add_space(6.0);
+                        draw_chart(ui, chart, 130.0);
+                    }
+                    if !slide.elements.is_empty() {
+                        let (canvas, _) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 160.0),
+                            egui::Sense::hover(),
+                        );
+                        let painter = ui.painter_at(canvas);
+                        for (ei, el) in slide.elements.iter_mut().enumerate() {
+                            let er = egui::Rect::from_min_size(
+                                canvas.min + egui::vec2(el.x, el.y - 120.0),
+                                egui::vec2(el.w, el.h),
+                            );
+                            let resp = ui.interact(
+                                er,
+                                egui::Id::new(("deck_el", el.id)),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if resp.clicked() {
+                                self.sel_el = Some(ei);
+                            }
+                            if resp.dragged() {
+                                el.x += resp.drag_delta().x;
+                                el.y += resp.drag_delta().y;
+                                self.dirty = true;
+                            }
+                            painter.rect_filled(er, 6.0, to_egui_color(el.fill));
+                            painter.rect_stroke(
+                                er,
+                                6.0,
+                                egui::Stroke::new(
+                                    if self.sel_el == Some(ei) { 2.5 } else { 1.2 },
+                                    to_egui_color(el.stroke),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.text(
+                                er.center(),
+                                egui::Align2::CENTER_CENTER,
+                                &el.text,
+                                egui::FontId::proportional(el.font_size),
+                                to_egui_color(el.text_color),
+                            );
+                        }
+                    }
                 });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.label("Speaker Notes:");
             ui.add(
                 egui::TextEdit::multiline(&mut slide.notes)
-                    .desired_rows(4)
+                    .desired_rows(3)
                     .desired_width(f32::INFINITY),
             );
         });
@@ -402,7 +556,7 @@ impl eframe::App for DeckApp {
 fn main() -> eframe::Result<()> {
     run_vellum_app(
         "Vellum Deck — Offline Presentations",
-        [1120.0, 720.0],
+        [1140.0, 740.0],
         |cc| Box::new(DeckApp::new(cc)),
     )
 }

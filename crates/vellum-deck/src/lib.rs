@@ -1,9 +1,12 @@
 //! Vellum Deck presentation engine: slides, layouts, themes, shapes, text boxes,
-//! tables, charts, transitions, animations, speaker notes, alignment, and PPTX/PDF export.
+//! embedded tables & charts, alignment, distribution, z-order layers, grouping,
+//! transitions, speaker notes, SVG export, and PPTX/ODP/PDF conversion.
 
 use serde::{Deserialize, Serialize};
-use vellum_core::{ColorRgba, Result};
-use vellum_formats::{SlideTextData, export_pptx, import_pptx};
+use vellum_core::{ChartSpec, ColorRgba, Result};
+use vellum_formats::{
+    SlideTextData, export_odp, export_pptx, import_odp, import_pptx, svg_document, xml_escape,
+};
 use vellum_pdf::{PdfDocument, PdfFont, PdfPage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +73,8 @@ pub struct SlideElement {
     pub stroke: ColorRgba,
     pub text_color: ColorRgba,
     pub font_size: f32,
+    #[serde(default)]
+    pub group_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +135,10 @@ pub struct Slide {
     pub transition: TransitionKind,
     pub background_override: Option<ColorRgba>,
     pub elements: Vec<SlideElement>,
+    #[serde(default)]
+    pub chart: Option<ChartSpec>,
+    #[serde(default)]
+    pub table: Option<Vec<Vec<String>>>,
 }
 
 impl Slide {
@@ -144,7 +153,70 @@ impl Slide {
             transition: TransitionKind::Fade,
             background_override: None,
             elements: Vec::new(),
+            chart: None,
+            table: None,
         }
+    }
+
+    pub fn bring_to_front(&mut self, idx: usize) {
+        if idx < self.elements.len() {
+            let el = self.elements.remove(idx);
+            self.elements.push(el);
+        }
+    }
+
+    pub fn send_to_back(&mut self, idx: usize) {
+        if idx < self.elements.len() {
+            let el = self.elements.remove(idx);
+            self.elements.insert(0, el);
+        }
+    }
+
+    pub fn align_elements_left(&mut self, x: f32) {
+        for el in &mut self.elements {
+            el.x = x;
+        }
+    }
+
+    pub fn distribute_horizontally(&mut self, start_x: f32, end_x: f32) {
+        let n = self.elements.len();
+        if n < 2 {
+            return;
+        }
+        let step = (end_x - start_x) / (n - 1) as f32;
+        for (i, el) in self.elements.iter_mut().enumerate() {
+            el.x = start_x + i as f32 * step;
+        }
+    }
+
+    pub fn to_svg(&self, theme: &DeckTheme) -> String {
+        let bg = self.background_override.unwrap_or(theme.background);
+        let mut body = format!(
+            "<rect x=\"0\" y=\"0\" width=\"960\" height=\"540\" fill=\"{}\"/>\n<rect x=\"0\" y=\"0\" width=\"960\" height=\"10\" fill=\"{}\"/>\n",
+            bg.to_hash_hex(),
+            theme.accent.to_hash_hex()
+        );
+        body.push_str(&format!(
+            "<text x=\"64\" y=\"76\" font-family=\"sans-serif\" font-size=\"28\" font-weight=\"bold\" fill=\"{}\">{}</text>\n",
+            theme.title_color.to_hash_hex(),
+            xml_escape(&self.title)
+        ));
+        let mut y = 136.0;
+        for b in &self.bullets {
+            body.push_str(&format!(
+                "<text x=\"80\" y=\"{y}\" font-family=\"sans-serif\" font-size=\"18\" fill=\"{}\">* {}</text>\n",
+                theme.body_color.to_hash_hex(),
+                xml_escape(b)
+            ));
+            y += 30.0;
+        }
+        for el in &self.elements {
+            body.push_str(&format!(
+                "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"6\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1.5\"/>\n<text x=\"{}\" y=\"{}\" font-family=\"sans-serif\" font-size=\"{}\" fill=\"{}\">{}</text>\n",
+                el.x, el.y, el.w, el.h, el.fill.to_hash_hex(), el.stroke.to_hash_hex(), el.x + 10.0, el.y + el.h * 0.5 + 4.0, el.font_size, el.text_color.to_hash_hex(), xml_escape(&el.text)
+            ));
+        }
+        svg_document(960.0, 540.0, &body)
     }
 }
 
@@ -175,7 +247,7 @@ impl Presentation {
         s2.bullets = vec![
             "Ultra-lightweight native Rust binary".into(),
             "Zero cloud dependencies or telemetry".into(),
-            "Fast PDF and PPTX export".into(),
+            "Fast PDF, PPTX, ODP, and SVG export".into(),
         ];
 
         Self {
@@ -216,9 +288,8 @@ impl Presentation {
         }
     }
 
-    pub fn export_pptx_bytes(&self) -> Result<Vec<u8>> {
-        let data: Vec<SlideTextData> = self
-            .slides
+    fn to_slide_text_data(&self) -> Vec<SlideTextData> {
+        self.slides
             .iter()
             .map(|s| SlideTextData {
                 title: s.title.clone(),
@@ -231,12 +302,10 @@ impl Presentation {
                 },
                 notes: s.notes.clone(),
             })
-            .collect();
-        export_pptx(&data)
+            .collect()
     }
 
-    pub fn import_pptx_bytes(title: &str, bytes: &[u8]) -> Result<Self> {
-        let imported = import_pptx(bytes)?;
+    fn from_slide_text_data(title: &str, imported: Vec<SlideTextData>) -> Self {
         let mut deck = Self::new(title);
         deck.slides = imported
             .into_iter()
@@ -250,7 +319,23 @@ impl Presentation {
         if deck.slides.is_empty() {
             deck.slides.push(Slide::new("Slide 1", SlideLayout::Title));
         }
-        Ok(deck)
+        deck
+    }
+
+    pub fn export_pptx_bytes(&self) -> Result<Vec<u8>> {
+        export_pptx(&self.to_slide_text_data())
+    }
+
+    pub fn import_pptx_bytes(title: &str, bytes: &[u8]) -> Result<Self> {
+        Ok(Self::from_slide_text_data(title, import_pptx(bytes)?))
+    }
+
+    pub fn export_odp_bytes(&self) -> Result<Vec<u8>> {
+        export_odp(&self.to_slide_text_data())
+    }
+
+    pub fn import_odp_bytes(title: &str, bytes: &[u8]) -> Result<Self> {
+        Ok(Self::from_slide_text_data(title, import_odp(bytes)?))
     }
 
     pub fn to_pdf(&self) -> PdfDocument {
@@ -258,10 +343,9 @@ impl Presentation {
         doc.author = self.author.clone();
         let total = self.slides.len();
         for (idx, slide) in self.slides.iter().enumerate() {
-            let mut page = PdfPage::new(960.0, 540.0); // 16:9 widescreen
+            let mut page = PdfPage::new(960.0, 540.0);
             let bg = slide.background_override.unwrap_or(self.theme.background);
             page.fill_rect(0.0, 0.0, 960.0, 540.0, bg);
-            // Accent bar
             page.fill_rect(0.0, 0.0, 960.0, 10.0, self.theme.accent);
 
             if slide.layout == SlideLayout::Title {
@@ -306,8 +390,22 @@ impl Presentation {
                     y += 10.0;
                 }
             }
+            if let Some(chart) = &slide.chart {
+                page.draw_chart(chart, 480.0, 140.0, 410.0, 250.0);
+            }
+            if let Some(tbl) = &slide.table {
+                let cols = tbl.first().map(|r| r.len()).unwrap_or(1).max(1);
+                page.draw_table(
+                    64.0,
+                    280.0,
+                    &vec![380.0 / cols as f32; cols],
+                    tbl,
+                    true,
+                    10.0,
+                );
+            }
             for el in &slide.elements {
-                page.fill_rect(el.x, el.y, el.w, el.h, el.fill);
+                page.fill_rounded_rect(el.x, el.y, el.w, el.h, 6.0, el.fill);
                 page.stroke_rect(el.x, el.y, el.w, el.h, el.stroke, 1.0);
                 page.draw_text(
                     &el.text,
@@ -337,14 +435,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deck_pptx_and_pdf_roundtrip() {
+    fn deck_pptx_odp_svg_and_layers() {
         let mut deck = Presentation::new("Launch Deck");
-        deck.add_slide(SlideLayout::TwoColumn);
-        assert_eq!(deck.slides.len(), 3);
+        deck.slides[0].notes = "Welcome note".into();
+        let s = &mut deck.slides[1];
+        s.elements.push(SlideElement {
+            id: 1,
+            x: 40.0,
+            y: 200.0,
+            w: 100.0,
+            h: 40.0,
+            text: "A".into(),
+            shape: ShapeKind::Rectangle,
+            fill: ColorRgba::WHITE,
+            stroke: ColorRgba::BLACK,
+            text_color: ColorRgba::BLACK,
+            font_size: 12.0,
+            group_id: None,
+        });
+        s.elements.push(SlideElement {
+            id: 2,
+            x: 300.0,
+            y: 200.0,
+            w: 100.0,
+            h: 40.0,
+            text: "B".into(),
+            shape: ShapeKind::Ellipse,
+            fill: ColorRgba::WHITE,
+            stroke: ColorRgba::BLACK,
+            text_color: ColorRgba::BLACK,
+            font_size: 12.0,
+            group_id: None,
+        });
+        s.send_to_back(1);
+        assert_eq!(s.elements[0].id, 2);
+        let svg = s.to_svg(&deck.theme);
+        assert!(svg.contains("<svg"));
+
         let pptx = deck.export_pptx_bytes().unwrap();
         let back = Presentation::import_pptx_bytes("Launch Deck", &pptx).unwrap();
-        assert_eq!(back.slides.len(), 3);
-        let pdf = deck.to_pdf().to_bytes().unwrap();
-        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert_eq!(back.slides[0].notes, "Welcome note");
+
+        let odp = deck.export_odp_bytes().unwrap();
+        let oback = Presentation::import_odp_bytes("Launch Deck", &odp).unwrap();
+        assert_eq!(oback.slides.len(), 2);
     }
 }

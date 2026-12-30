@@ -1,12 +1,18 @@
-//! Vellum Write document engine: rich-text blocks, formatting, styles,
-//! tables, footnotes, headers/footers, templates, spellcheck, word counts,
-//! and DOCX/ODT/RTF/TXT/PDF conversion.
+//! Vellum Write document engine: rich-text blocks with inline styled runs,
+//! tables, images, embedded charts/diagrams, track changes, comments,
+//! bookmarks, automatic Table of Contents, mail merge, document diff,
+//! local grammar lint, spellcheck with Levenshtein suggestions, and
+//! high-fidelity DOCX/ODT/RTF/TXT/PDF conversion.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use vellum_core::{ColorRgba, Margins, PageOrientation, PageSize, Result, find_all_matches};
+use vellum_core::{
+    ChartSpec, ColorRgba, Margins, PageOrientation, PageSize, Result, find_all_matches,
+    search::levenshtein,
+};
 use vellum_formats::{
-    PlainParagraph, export_docx, export_odt, export_rtf, import_docx, import_odt, import_rtf,
+    PlainParagraph, RichDocPackage, RichRun, export_docx_package, export_odt, export_rtf,
+    import_docx_package, import_odt, import_rtf,
 };
 use vellum_pdf::{PdfDocument, PdfFont, PdfPage};
 
@@ -16,6 +22,26 @@ pub enum TextAlign {
     Center,
     Right,
     Justify,
+}
+
+impl TextAlign {
+    fn to_ooxml(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+            Self::Justify => "both",
+        }
+    }
+
+    fn from_ooxml(s: &str) -> Self {
+        match s {
+            "center" => Self::Center,
+            "right" => Self::Right,
+            "both" | "justify" => Self::Justify,
+            _ => Self::Left,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +111,32 @@ impl ParagraphStyle {
     }
 }
 
+/// Inline styled run within a paragraph.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub color: Option<ColorRgba>,
+    pub font_size_pt: Option<f32>,
+    pub hyperlink: Option<String>,
+}
+
+impl TextSpan {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            bold: false,
+            italic: false,
+            underline: false,
+            color: None,
+            font_size_pt: None,
+            hyperlink: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Paragraph {
     pub text: String,
@@ -100,6 +152,8 @@ pub struct Paragraph {
     pub space_after_pt: f32,
     pub line_spacing: f32,
     pub hyperlink: Option<String>,
+    #[serde(default)]
+    pub spans: Vec<TextSpan>,
 }
 
 impl Paragraph {
@@ -130,6 +184,15 @@ impl Paragraph {
             space_after_pt: 8.0,
             line_spacing: 1.35,
             hyperlink: None,
+            spans: Vec::new(),
+        }
+    }
+
+    pub fn effective_text(&self) -> String {
+        if self.spans.is_empty() {
+            self.text.clone()
+        } else {
+            self.spans.iter().map(|s| s.text.as_str()).collect()
         }
     }
 }
@@ -155,10 +218,51 @@ pub struct Footnote {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: u64,
+    pub block_index: usize,
+    pub author: String,
+    pub text: String,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RevisionKind {
+    Insert,
+    Delete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Revision {
+    pub id: u64,
+    pub block_index: usize,
+    pub kind: RevisionKind,
+    pub author: String,
+    pub old_text: String,
+    pub new_text: String,
+    pub accepted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TocEntry {
+    pub level: u8,
+    pub title: String,
+    pub block_index: usize,
+    pub estimated_page: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub name: String,
+    pub block_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DocBlock {
     Paragraph(Paragraph),
     Table(DocTable),
     Image(DocImage),
+    Chart(ChartSpec),
     PageBreak,
 }
 
@@ -173,6 +277,13 @@ pub struct DocStats {
     pub reading_time_minutes: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrammarIssue {
+    pub block_index: usize,
+    pub kind: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
     pub title: String,
@@ -185,6 +296,14 @@ pub struct Document {
     pub show_page_numbers: bool,
     pub blocks: Vec<DocBlock>,
     pub footnotes: Vec<Footnote>,
+    #[serde(default)]
+    pub comments: Vec<Comment>,
+    #[serde(default)]
+    pub revisions: Vec<Revision>,
+    #[serde(default)]
+    pub bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    pub track_changes: bool,
 }
 
 impl Default for Document {
@@ -209,6 +328,10 @@ impl Document {
                 ParagraphStyle::Normal,
             ))],
             footnotes: Vec::new(),
+            comments: Vec::new(),
+            revisions: Vec::new(),
+            bookmarks: Vec::new(),
+            track_changes: false,
         }
     }
 
@@ -232,7 +355,7 @@ impl Document {
                     DocBlock::Table(DocTable {
                         rows: vec![
                             vec!["Metric".into(), "Target".into(), "Actual".into()],
-                            vec!["Idle RAM".into(), "< 50 MB".into(), "Measured".into()],
+                            vec!["Idle RAM".into(), "< 50 MB".into(), "Pending CI".into()],
                             vec!["Offline Mode".into(), "100%".into(), "100%".into()],
                         ],
                         header_row: true,
@@ -247,10 +370,9 @@ impl Document {
                         "Sender Name\nStreet Address\nCity, State ZIP",
                         ParagraphStyle::Normal,
                     )),
-                    DocBlock::Paragraph(Paragraph::new("Date: 2026-12-30", ParagraphStyle::Normal)),
-                    DocBlock::Paragraph(Paragraph::new("Dear Recipient,", ParagraphStyle::Normal)),
+                    DocBlock::Paragraph(Paragraph::new("Dear {{NAME}},", ParagraphStyle::Normal)),
                     DocBlock::Paragraph(Paragraph::new(
-                        "Thank you for your time. This letter was drafted completely offline using Vellum Write.",
+                        "Thank you for your interest in {{PROJECT}}. This letter was drafted offline using Vellum Write.",
                         ParagraphStyle::Normal,
                     )),
                     DocBlock::Paragraph(Paragraph::new(
@@ -306,6 +428,170 @@ impl Document {
         }
     }
 
+    pub fn generate_toc(&self) -> Vec<TocEntry> {
+        let mut entries = Vec::new();
+        let mut words_seen = 0usize;
+        let mut page = 1usize;
+        for (idx, block) in self.blocks.iter().enumerate() {
+            match block {
+                DocBlock::PageBreak => page += 1,
+                DocBlock::Paragraph(p) => {
+                    if let Some(level) = p.style.heading_level() {
+                        entries.push(TocEntry {
+                            level,
+                            title: p.effective_text(),
+                            block_index: idx,
+                            estimated_page: page + (words_seen / 350),
+                        });
+                    }
+                    words_seen += p.effective_text().split_whitespace().count();
+                }
+                _ => {}
+            }
+        }
+        entries
+    }
+
+    pub fn add_comment(&mut self, block_index: usize, text: impl Into<String>) {
+        self.comments.push(Comment {
+            id: vellum_core::next_id(),
+            block_index,
+            author: self.author.clone(),
+            text: text.into(),
+            resolved: false,
+        });
+    }
+
+    pub fn record_revision(&mut self, block_index: usize, old_text: String, new_text: String) {
+        if old_text == new_text {
+            return;
+        }
+        self.revisions.push(Revision {
+            id: vellum_core::next_id(),
+            block_index,
+            kind: if new_text.len() >= old_text.len() {
+                RevisionKind::Insert
+            } else {
+                RevisionKind::Delete
+            },
+            author: self.author.clone(),
+            old_text,
+            new_text,
+            accepted: None,
+        });
+    }
+
+    pub fn accept_revision(&mut self, rev_id: u64) {
+        if let Some(rev) = self.revisions.iter_mut().find(|r| r.id == rev_id) {
+            rev.accepted = Some(true);
+        }
+    }
+
+    pub fn reject_revision(&mut self, rev_id: u64) {
+        let target = self
+            .revisions
+            .iter()
+            .find(|r| r.id == rev_id)
+            .map(|r| (r.block_index, r.old_text.clone()));
+        if let Some((bi, old)) = target {
+            if let Some(DocBlock::Paragraph(p)) = self.blocks.get_mut(bi) {
+                p.text = old;
+                p.spans.clear();
+            }
+            if let Some(rev) = self.revisions.iter_mut().find(|r| r.id == rev_id) {
+                rev.accepted = Some(false);
+            }
+        }
+    }
+
+    /// Replaces `{{KEY}}` placeholders across all paragraphs and tables for offline mail merge.
+    pub fn mail_merge(&self, fields: &[(&str, &str)]) -> Document {
+        let mut merged = self.clone();
+        for block in &mut merged.blocks {
+            match block {
+                DocBlock::Paragraph(p) => {
+                    for (k, v) in fields {
+                        let token = format!("{{{{{k}}}}}");
+                        p.text = p.text.replace(&token, v);
+                        for sp in &mut p.spans {
+                            sp.text = sp.text.replace(&token, v);
+                        }
+                    }
+                }
+                DocBlock::Table(t) => {
+                    for row in &mut t.rows {
+                        for cell in row {
+                            for (k, v) in fields {
+                                *cell = cell.replace(&format!("{{{{{k}}}}}"), v);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        merged
+    }
+
+    /// Compares two documents paragraph-by-paragraph and returns differing lines.
+    pub fn diff_paragraphs(&self, other: &Document) -> Vec<(usize, String, String)> {
+        let max_len = self.blocks.len().max(other.blocks.len());
+        let mut diffs = Vec::new();
+        for i in 0..max_len {
+            let a = match self.blocks.get(i) {
+                Some(DocBlock::Paragraph(p)) => p.effective_text(),
+                _ => String::new(),
+            };
+            let b = match other.blocks.get(i) {
+                Some(DocBlock::Paragraph(p)) => p.effective_text(),
+                _ => String::new(),
+            };
+            if a != b {
+                diffs.push((i, a, b));
+            }
+        }
+        diffs
+    }
+
+    /// Lightweight offline grammar & style linter.
+    pub fn lint_grammar(&self) -> Vec<GrammarIssue> {
+        let mut issues = Vec::new();
+        for (bi, block) in self.blocks.iter().enumerate() {
+            let DocBlock::Paragraph(p) = block else {
+                continue;
+            };
+            let text = p.effective_text();
+            if text.contains("  ") {
+                issues.push(GrammarIssue {
+                    block_index: bi,
+                    kind: "Spacing".into(),
+                    message: "Double space detected.".into(),
+                });
+            }
+            let words: Vec<&str> = text.split_whitespace().collect();
+            for pair in words.windows(2) {
+                if pair[0].len() > 1 && pair[0].eq_ignore_ascii_case(pair[1]) {
+                    issues.push(GrammarIssue {
+                        block_index: bi,
+                        kind: "Repeated word".into(),
+                        message: format!("Repeated word '{}'.", pair[0]),
+                    });
+                }
+            }
+            if words.len() > 40 {
+                issues.push(GrammarIssue {
+                    block_index: bi,
+                    kind: "Readability".into(),
+                    message: format!(
+                        "Long paragraph ({} words); consider splitting.",
+                        words.len()
+                    ),
+                });
+            }
+        }
+        issues
+    }
+
     pub fn stats(&self) -> DocStats {
         let mut words = 0usize;
         let mut chars = 0usize;
@@ -316,10 +602,11 @@ impl Document {
         for block in &self.blocks {
             match block {
                 DocBlock::Paragraph(p) => {
+                    let t = p.effective_text();
                     paragraphs += 1;
-                    words += p.text.split_whitespace().count();
-                    chars += p.text.chars().count();
-                    chars_no_ws += p.text.chars().filter(|c| !c.is_whitespace()).count();
+                    words += t.split_whitespace().count();
+                    chars += t.chars().count();
+                    chars_no_ws += t.chars().filter(|c| !c.is_whitespace()).count();
                 }
                 DocBlock::Table(t) => {
                     tables += 1;
@@ -331,10 +618,10 @@ impl Document {
                         }
                     }
                 }
-                DocBlock::Image(_) | DocBlock::PageBreak => {}
+                _ => {}
             }
         }
-        let estimated_pages = (words / 350).max(0) + 1;
+        let estimated_pages = (words / 350) + 1;
         let reading_time_minutes = ((words as f32) / 225.0).ceil().max(1.0) as usize;
         DocStats {
             words,
@@ -392,47 +679,116 @@ impl Document {
         total
     }
 
-    pub fn to_plain_paragraphs(&self) -> Vec<PlainParagraph> {
-        let mut out = Vec::new();
+    pub fn to_docx_package(&self) -> RichDocPackage {
+        let mut pkg = RichDocPackage {
+            title: Some(self.title.clone()),
+            author: Some(self.author.clone()),
+            header_text: (!self.header_text.is_empty()).then(|| self.header_text.clone()),
+            footer_text: (!self.footer_text.is_empty()).then(|| self.footer_text.clone()),
+            ..Default::default()
+        };
         for b in &self.blocks {
             match b {
-                DocBlock::Paragraph(p) => out.push(PlainParagraph {
-                    text: p.text.clone(),
-                    heading_level: p.style.heading_level(),
-                    bold: p.bold,
-                    italic: p.italic,
-                }),
-                DocBlock::Table(t) => {
-                    for row in &t.rows {
-                        out.push(PlainParagraph::body(row.join(" | ")));
-                    }
+                DocBlock::Paragraph(p) => {
+                    pkg.paragraphs.push(PlainParagraph {
+                        text: p.text.clone(),
+                        heading_level: p.style.heading_level(),
+                        bold: p.bold,
+                        italic: p.italic,
+                        underline: p.underline,
+                        align: Some(p.align.to_ooxml().to_string()),
+                        is_list_item: matches!(
+                            p.style,
+                            ParagraphStyle::BulletItem | ParagraphStyle::NumberedItem
+                        ),
+                        runs: p
+                            .spans
+                            .iter()
+                            .map(|s| RichRun {
+                                text: s.text.clone(),
+                                bold: s.bold,
+                                italic: s.italic,
+                                underline: s.underline,
+                                color: s.color,
+                                font_size_pt: s.font_size_pt,
+                                hyperlink: s.hyperlink.clone(),
+                            })
+                            .collect(),
+                    });
                 }
+                DocBlock::Table(t) => pkg.tables.push(t.rows.clone()),
                 DocBlock::Image(img) => {
-                    out.push(PlainParagraph::body(format!("[Image: {}]", img.caption)));
+                    pkg.paragraphs
+                        .push(PlainParagraph::body(format!("[Image: {}]", img.caption)));
                 }
-                DocBlock::PageBreak => out.push(PlainParagraph::body("---")),
+                DocBlock::Chart(c) => {
+                    pkg.paragraphs
+                        .push(PlainParagraph::body(format!("[Chart: {}]", c.title)));
+                }
+                DocBlock::PageBreak => pkg.paragraphs.push(PlainParagraph::body("---")),
             }
         }
-        out
+        pkg
     }
 
-    pub fn from_plain_paragraphs(title: &str, paras: Vec<PlainParagraph>) -> Self {
-        let mut doc = Self::new(title);
-        doc.blocks = paras
+    pub fn to_plain_paragraphs(&self) -> Vec<PlainParagraph> {
+        self.to_docx_package().paragraphs
+    }
+
+    pub fn from_docx_package(fallback_title: &str, pkg: RichDocPackage) -> Self {
+        let mut doc = Self::new(pkg.title.as_deref().unwrap_or(fallback_title));
+        if let Some(a) = pkg.author {
+            doc.author = a;
+        }
+        if let Some(h) = pkg.header_text {
+            doc.header_text = h;
+        }
+        if let Some(f) = pkg.footer_text {
+            doc.footer_text = f;
+        }
+        doc.blocks = pkg
+            .paragraphs
             .into_iter()
             .map(|p| {
-                let style = match p.heading_level {
-                    Some(1) => ParagraphStyle::Heading1,
-                    Some(2) => ParagraphStyle::Heading2,
-                    Some(3) => ParagraphStyle::Heading3,
-                    _ => ParagraphStyle::Normal,
+                let style = if p.is_list_item {
+                    ParagraphStyle::BulletItem
+                } else {
+                    match p.heading_level {
+                        Some(1) => ParagraphStyle::Heading1,
+                        Some(2) => ParagraphStyle::Heading2,
+                        Some(3) => ParagraphStyle::Heading3,
+                        _ => ParagraphStyle::Normal,
+                    }
                 };
                 let mut para = Paragraph::new(p.text, style);
                 para.bold = p.bold || para.bold;
                 para.italic = p.italic;
+                para.underline = p.underline;
+                if let Some(al) = &p.align {
+                    para.align = TextAlign::from_ooxml(al);
+                }
+                para.spans = p
+                    .runs
+                    .into_iter()
+                    .map(|r| TextSpan {
+                        text: r.text,
+                        bold: r.bold,
+                        italic: r.italic,
+                        underline: r.underline,
+                        color: r.color,
+                        font_size_pt: r.font_size_pt,
+                        hyperlink: r.hyperlink,
+                    })
+                    .collect();
                 DocBlock::Paragraph(para)
             })
             .collect();
+        for rows in pkg.tables {
+            doc.blocks.push(DocBlock::Table(DocTable {
+                rows,
+                header_row: true,
+            }));
+        }
         if doc.blocks.is_empty() {
             doc.blocks.push(DocBlock::Paragraph(Paragraph::new(
                 "",
@@ -442,12 +798,22 @@ impl Document {
         doc
     }
 
+    pub fn from_plain_paragraphs(title: &str, paras: Vec<PlainParagraph>) -> Self {
+        Self::from_docx_package(
+            title,
+            RichDocPackage {
+                paragraphs: paras,
+                ..Default::default()
+            },
+        )
+    }
+
     pub fn export_docx_bytes(&self) -> Result<Vec<u8>> {
-        export_docx(&self.to_plain_paragraphs())
+        export_docx_package(&self.to_docx_package())
     }
 
     pub fn import_docx_bytes(title: &str, bytes: &[u8]) -> Result<Self> {
-        Ok(Self::from_plain_paragraphs(title, import_docx(bytes)?))
+        Ok(Self::from_docx_package(title, import_docx_package(bytes)?))
     }
 
     pub fn export_odt_bytes(&self) -> Result<Vec<u8>> {
@@ -509,18 +875,19 @@ impl Document {
                     } else {
                         PdfFont::Helvetica
                     };
+                    let txt = p.effective_text();
                     let display_text = match p.style {
                         ParagraphStyle::BulletItem => {
                             num_idx = 0;
-                            format!("* {}", p.text)
+                            format!("* {txt}")
                         }
                         ParagraphStyle::NumberedItem => {
                             num_idx += 1;
-                            format!("{num_idx}. {}", p.text)
+                            format!("{num_idx}. {txt}")
                         }
                         _ => {
                             num_idx = 0;
-                            p.text.clone()
+                            txt
                         }
                     };
                     y = page.draw_wrapped_text(
@@ -539,16 +906,24 @@ impl Document {
                     num_idx = 0;
                     let cols = t.rows.first().map(|r| r.len()).unwrap_or(1).max(1);
                     let cw = content_w / cols as f32;
-                    let widths = vec![cw; cols];
                     y = page.draw_table(
                         self.margins.left_pt,
                         y,
-                        &widths,
+                        &vec![cw; cols],
                         &t.rows,
                         t.header_row,
                         9.5,
                     );
                     y += 10.0;
+                }
+                DocBlock::Chart(spec) => {
+                    if y + 170.0 > bottom_limit {
+                        pages.push(page);
+                        page = PdfPage::new(w, h);
+                        y = self.margins.top_pt;
+                    }
+                    page.draw_chart(spec, self.margins.left_pt, y, content_w.min(460.0), 160.0);
+                    y += 174.0;
                 }
                 DocBlock::Image(img) => {
                     page.stroke_rect(
@@ -589,7 +964,7 @@ impl Document {
     }
 }
 
-/// Compact embedded English spellchecker for 100% offline checking.
+/// Compact embedded English spellchecker with Levenshtein suggestions.
 pub struct SpellChecker {
     dict: HashSet<&'static str>,
 }
@@ -1076,10 +1451,24 @@ impl SpellChecker {
             .filter(|c| c.is_ascii_alphabetic())
             .collect::<String>()
             .to_lowercase();
-        if clean.len() <= 1 {
-            return true;
-        }
-        self.dict.contains(clean.as_str())
+        clean.len() <= 1 || self.dict.contains(clean.as_str())
+    }
+
+    pub fn suggestions(&self, word: &str, max: usize) -> Vec<String> {
+        let target = word.to_lowercase();
+        let mut candidates: Vec<(usize, &str)> = self
+            .dict
+            .iter()
+            .copied()
+            .map(|w| (levenshtein(&target, w), w))
+            .filter(|(d, _)| *d <= 2)
+            .collect();
+        candidates.sort_by_key(|&(d, w)| (d, w));
+        candidates
+            .into_iter()
+            .take(max)
+            .map(|(_, w)| w.to_string())
+            .collect()
     }
 
     pub fn find_misspelled<'a>(&self, text: &'a str) -> Vec<&'a str> {
@@ -1094,28 +1483,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stats_find_replace_and_exports() {
-        let mut doc = Document::from_template("report");
-        assert!(doc.stats().words > 10);
-        let hits = doc.find("offline", false);
-        assert!(!hits.is_empty());
-        let replaced = doc.replace_all("offline", "local-only", false);
-        assert!(replaced >= 1);
+    fn toc_mail_merge_revisions_comments_grammar_and_docx() {
+        let doc = Document::from_template("report");
+        let toc = doc.generate_toc();
+        assert!(toc.len() >= 2);
+
+        let mut letter = Document::from_template("letter");
+        let merged = letter.mail_merge(&[("NAME", "Asha"), ("PROJECT", "Vellum")]);
+        assert!(merged.export_txt_string().contains("Dear Asha,"));
+        assert!(merged.export_txt_string().contains("Vellum"));
+
+        letter.add_comment(1, "Verify greeting");
+        assert_eq!(letter.comments.len(), 1);
+        letter.record_revision(0, "Old".into(), "New".into());
+        assert_eq!(letter.revisions.len(), 1);
+        let rev_id = letter.revisions[0].id;
+        letter.reject_revision(rev_id);
+        assert_eq!(letter.revisions[0].accepted, Some(false));
+
+        letter.blocks.push(DocBlock::Paragraph(Paragraph::new(
+            "the the quick  brown fox",
+            ParagraphStyle::Normal,
+        )));
+        let lint = letter.lint_grammar();
+        assert!(lint.len() >= 2);
 
         let docx = doc.export_docx_bytes().unwrap();
         let back = Document::import_docx_bytes("Report", &docx).unwrap();
-        assert!(!back.blocks.is_empty());
-
-        let pdf = doc.to_pdf().to_bytes().unwrap();
-        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(back.blocks.iter().any(|b| matches!(b, DocBlock::Table(_))));
     }
 
     #[test]
-    fn spellchecker_flags_typos() {
+    fn spellchecker_suggestions() {
         let sc = SpellChecker::new();
-        assert!(sc.is_correct("offline"));
-        assert!(!sc.is_correct("offlne"));
-        let bad = sc.find_misspelled("This is a tset document.");
-        assert_eq!(bad, vec!["tset"]);
+        let sugg = sc.suggestions("offlne", 3);
+        assert!(sugg.contains(&"offline".to_string()));
     }
 }

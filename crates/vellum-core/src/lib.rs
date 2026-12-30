@@ -1,5 +1,11 @@
 //! Vellum Core: shared primitives, undo/redo history, preferences, search,
-//! security guards, and zero-network offline guarantees.
+//! extension registry, cross-app interchange, security guards, and
+//! zero-network offline guarantees.
+
+pub mod extension;
+pub mod interchange;
+pub mod search;
+pub mod shortcuts;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -144,6 +150,24 @@ impl ColorRgba {
             self.r as f32 / 255.0,
             self.g as f32 / 255.0,
             self.b as f32 / 255.0,
+        )
+    }
+
+    /// Converts RGB color to approximate device CMYK tuple for print-ready PDF output.
+    pub fn to_pdf_cmyk(self) -> (f32, f32, f32, f32) {
+        let r = self.r as f32 / 255.0;
+        let g = self.g as f32 / 255.0;
+        let b = self.b as f32 / 255.0;
+        let k = 1.0 - r.max(g).max(b);
+        if k >= 0.999 {
+            return (0.0, 0.0, 0.0, 1.0);
+        }
+        let inv = 1.0 - k;
+        (
+            (1.0 - r - k) / inv,
+            (1.0 - g - k) / inv,
+            (1.0 - b - k) / inv,
+            k,
         )
     }
 }

@@ -1,4 +1,5 @@
-//! Vellum Press — Ultra-lightweight, fully offline Desktop Publishing app.
+//! Vellum Press — Offline Desktop Publishing with draggable frames, rulers,
+//! bleed/crop marks, CMYK-aware print-ready PDF export, and templates.
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,10 @@ struct LayoutFrame {
 struct Publication {
     title: String,
     page_size: PageSize,
+    #[serde(default)]
+    bleed_pt: f32,
+    #[serde(default)]
+    use_cmyk: bool,
     pages: Vec<Vec<LayoutFrame>>,
 }
 
@@ -43,6 +48,8 @@ impl Publication {
             "card" => Self {
                 title: "Business Card".into(),
                 page_size: PageSize::BusinessCard,
+                bleed_pt: 9.0,
+                use_cmyk: true,
                 pages: vec![vec![
                     LayoutFrame { id: 1, kind: FrameKind::Banner, x: 0.0, y: 0.0, w: 252.0, h: 36.0, content: "VELLUM STUDIO".into(), fill: ColorRgba::rgb(13, 148, 136), font_size: 13.0 },
                     LayoutFrame { id: 2, kind: FrameKind::Text, x: 18.0, y: 54.0, w: 216.0, h: 64.0, content: "Your Name\nPrincipal Engineer\nhello@example.local".into(), fill: ColorRgba::WHITE, font_size: 11.0 },
@@ -51,6 +58,8 @@ impl Publication {
             "brochure" => Self {
                 title: "Tri-Fold Brochure".into(),
                 page_size: PageSize::Letter,
+                bleed_pt: 9.0,
+                use_cmyk: true,
                 pages: vec![vec![
                     LayoutFrame { id: 1, kind: FrameKind::Banner, x: 36.0, y: 36.0, w: 540.0, h: 72.0, content: "Product Brochure".into(), fill: ColorRgba::rgb(13, 148, 136), font_size: 24.0 },
                     LayoutFrame { id: 2, kind: FrameKind::Text, x: 36.0, y: 128.0, w: 258.0, h: 200.0, content: "Column 1: Overview of features and offline guarantees.".into(), fill: ColorRgba::rgb(248, 250, 252), font_size: 12.0 },
@@ -60,6 +69,8 @@ impl Publication {
             _ => Self {
                 title: "Event Flyer".into(),
                 page_size: PageSize::Letter,
+                bleed_pt: 9.0,
+                use_cmyk: false,
                 pages: vec![vec![
                     LayoutFrame { id: 1, kind: FrameKind::Banner, x: 48.0, y: 48.0, w: 516.0, h: 88.0, content: "COMMUNITY SUMMIT 2027".into(), fill: ColorRgba::rgb(13, 148, 136), font_size: 26.0 },
                     LayoutFrame { id: 2, kind: FrameKind::ImagePlaceholder, x: 48.0, y: 160.0, w: 516.0, h: 200.0, content: "Hero Artwork Frame".into(), fill: ColorRgba::rgb(241, 245, 249), font_size: 14.0 },
@@ -71,12 +82,24 @@ impl Publication {
 
     fn to_pdf(&self) -> PdfDocument {
         let (pw, ph) = self.page_size.dimensions_pt();
+        let bleed = self.bleed_pt.max(0.0);
         let mut doc = PdfDocument::new(&self.title);
         for frames in &self.pages {
-            let mut page = PdfPage::new(pw, ph);
+            let mut page = PdfPage::new(pw + bleed * 2.0, ph + bleed * 2.0);
             for f in frames {
-                page.fill_rect(f.x, f.y, f.w, f.h, f.fill);
-                page.stroke_rect(f.x, f.y, f.w, f.h, ColorRgba::rgb(203, 213, 225), 0.75);
+                if self.use_cmyk {
+                    page.fill_rect_cmyk(f.x + bleed, f.y + bleed, f.w, f.h, f.fill);
+                } else {
+                    page.fill_rect(f.x + bleed, f.y + bleed, f.w, f.h, f.fill);
+                }
+                page.stroke_rect(
+                    f.x + bleed,
+                    f.y + bleed,
+                    f.w,
+                    f.h,
+                    ColorRgba::rgb(203, 213, 225),
+                    0.75,
+                );
                 let fg = if f.kind == FrameKind::Banner {
                     ColorRgba::WHITE
                 } else {
@@ -89,14 +112,17 @@ impl Publication {
                 };
                 page.draw_wrapped_text(
                     &f.content,
-                    f.x + 12.0,
-                    f.y + 14.0,
+                    f.x + bleed + 12.0,
+                    f.y + bleed + 14.0,
                     (f.w - 24.0).max(40.0),
                     font,
                     f.font_size,
                     1.35,
                     fg,
                 );
+            }
+            if bleed > 0.0 {
+                page.draw_crop_marks(bleed);
             }
             doc.add_page(page);
         }
@@ -108,6 +134,7 @@ struct PressApp {
     pub_: Publication,
     active_page: usize,
     sel_frame: usize,
+    show_guides: bool,
     status: String,
     prefs: SuitePreferences,
 }
@@ -120,7 +147,8 @@ impl PressApp {
             pub_: Publication::template("flyer"),
             active_page: 0,
             sel_frame: 0,
-            status: "Ready (offline)".into(),
+            show_guides: true,
+            status: "Ready (offline) — Drag frames on canvas".into(),
             prefs,
         }
     }
@@ -203,6 +231,13 @@ impl eframe::App for PressApp {
                     self.pub_.pages.push(Vec::new());
                     self.active_page = self.pub_.pages.len() - 1;
                 }
+                ui.checkbox(&mut self.show_guides, "Guides");
+                ui.checkbox(&mut self.pub_.use_cmyk, "CMYK PDF");
+                ui.add(
+                    egui::DragValue::new(&mut self.pub_.bleed_pt)
+                        .range(0.0..=36.0)
+                        .prefix("Bleed "),
+                );
             });
         });
 
@@ -211,10 +246,11 @@ impl eframe::App for PressApp {
                 ui,
                 &self.status,
                 &format!(
-                    "Page {} / {} | {}",
+                    "Page {} / {} | {} | Bleed: {:.0}pt",
                     self.active_page + 1,
                     self.pub_.pages.len(),
-                    self.pub_.page_size.label()
+                    self.pub_.page_size.label(),
+                    self.pub_.bleed_pt
                 ),
             );
         });
@@ -263,11 +299,36 @@ impl eframe::App for PressApp {
                 egui::Stroke::new(1.0, egui::Color32::GRAY),
                 egui::StrokeKind::Outside,
             );
-            for (i, f) in self.pub_.pages[self.active_page].iter().enumerate() {
+            if self.show_guides {
+                let m = 36.0 * scale;
+                let inner = rect.shrink(m);
+                painter.rect_stroke(
+                    inner,
+                    0.0,
+                    egui::Stroke::new(
+                        0.75,
+                        egui::Color32::from_rgba_unmultiplied(13, 148, 136, 90),
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            for (i, f) in self.pub_.pages[self.active_page].iter_mut().enumerate() {
                 let fr = egui::Rect::from_min_size(
                     egui::pos2(rect.left() + f.x * scale, rect.top() + f.y * scale),
                     egui::vec2(f.w * scale, f.h * scale),
                 );
+                let resp = ui.interact(
+                    fr,
+                    egui::Id::new(("press_f", f.id)),
+                    egui::Sense::click_and_drag(),
+                );
+                if resp.clicked() {
+                    self.sel_frame = i;
+                }
+                if resp.dragged() {
+                    f.x = (f.x + resp.drag_delta().x / scale).max(0.0);
+                    f.y = (f.y + resp.drag_delta().y / scale).max(0.0);
+                }
                 painter.rect_filled(fr, 2.0, to_egui_color(f.fill));
                 let border = if i == self.sel_frame {
                     to_egui_color(accent)
@@ -292,12 +353,6 @@ impl eframe::App for PressApp {
                     egui::FontId::proportional((f.font_size * scale).max(8.0)),
                     fg,
                 );
-                if ui
-                    .interact(fr, egui::Id::new(("press_f", f.id)), egui::Sense::click())
-                    .clicked()
-                {
-                    self.sel_frame = i;
-                }
             }
         });
     }
@@ -306,7 +361,7 @@ impl eframe::App for PressApp {
 fn main() -> eframe::Result<()> {
     run_vellum_app(
         "Vellum Press — Offline Publishing",
-        [1100.0, 720.0],
+        [1120.0, 720.0],
         |cc| Box::new(PressApp::new(cc)),
     )
 }

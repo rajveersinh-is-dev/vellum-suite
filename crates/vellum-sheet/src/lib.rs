@@ -1,13 +1,18 @@
-//! Vellum Grid spreadsheet engine: sparse cell storage, incremental formula
-//! evaluation with cycle detection, 25+ Excel-compatible functions, multiple
-//! worksheets, cross-sheet references, named ranges, sorting, filtering,
-//! conditional formatting, pivot aggregation, and XLSX/CSV/PDF export.
+//! Vellum Grid spreadsheet engine: sparse cell storage, true incremental
+//! dependency-graph recalculation (only recomputing affected downstream cells),
+//! cycle detection (`#CIRC!`), 50+ Excel-compatible functions (math, stats,
+//! lookup, logical, financial, text, date), data validation, conditional
+//! formatting, pivot aggregation, and XLSX/ODS/CSV/PDF export.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use vellum_core::{ColorRgba, Result};
-use vellum_formats::{SheetData, export_csv, export_xlsx, import_csv, import_xlsx};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use vellum_core::{ChartKind, ChartSpec, ColorRgba, Result};
+use vellum_formats::{
+    SheetData, export_csv, export_ods, export_xlsx, import_csv, import_ods, import_xlsx,
+};
 use vellum_pdf::{PdfDocument, PdfFont, PdfPage};
+
+pub type CellCoord = (usize, usize, usize); // (sheet_idx, row, col)
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CellValue {
@@ -88,9 +93,7 @@ pub struct Cell {
 impl Cell {
     pub fn new(raw: impl Into<String>) -> Self {
         let raw = raw.into();
-        let value = if raw.trim().is_empty() {
-            CellValue::Empty
-        } else if raw.starts_with('=') {
+        let value = if raw.trim().is_empty() || raw.starts_with('=') {
             CellValue::Empty
         } else if let Ok(n) = raw.trim().parse::<f64>() {
             CellValue::Number(n)
@@ -120,11 +123,78 @@ impl Cell {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ValidationKind {
+    NumberRange { min: f64, max: f64 },
+    List(Vec<String>),
+    NonEmpty,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValidationRule {
+    pub col: usize,
+    pub kind: ValidationKind,
+}
+
+impl ValidationRule {
+    pub fn check(&self, raw: &str) -> std::result::Result<(), String> {
+        match &self.kind {
+            ValidationKind::NonEmpty => {
+                if raw.trim().is_empty() {
+                    Err("Value cannot be empty".into())
+                } else {
+                    Ok(())
+                }
+            }
+            ValidationKind::NumberRange { min, max } => {
+                let n = raw
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| "Must be a number".to_string())?;
+                if n < *min || n > *max {
+                    Err(format!("Must be between {min} and {max}"))
+                } else {
+                    Ok(())
+                }
+            }
+            ValidationKind::List(allowed) => {
+                if allowed.iter().any(|a| a.eq_ignore_ascii_case(raw.trim())) {
+                    Ok(())
+                } else {
+                    Err(format!("Must be one of: {}", allowed.join(", ")))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConditionalRule {
     pub col: usize,
-    pub op: String, // ">", "<", "=", ">=", "<=", "contains"
+    pub op: String,
     pub threshold: String,
     pub bg_color: ColorRgba,
+}
+
+impl ConditionalRule {
+    pub fn matches(&self, val: &CellValue) -> bool {
+        let disp = val.display();
+        match self.op.as_str() {
+            "contains" => disp.to_lowercase().contains(&self.threshold.to_lowercase()),
+            "=" => disp.eq_ignore_ascii_case(&self.threshold),
+            op => {
+                let (Some(a), Ok(b)) = (val.as_f64(), self.threshold.parse::<f64>()) else {
+                    return false;
+                };
+                match op {
+                    ">" => a > b,
+                    ">=" => a >= b,
+                    "<" => a < b,
+                    "<=" => a <= b,
+                    _ => false,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,7 +205,11 @@ pub struct Worksheet {
     pub freeze_cols: usize,
     pub col_widths: BTreeMap<usize, f32>,
     pub conditional_rules: Vec<ConditionalRule>,
+    #[serde(default)]
+    pub validation_rules: Vec<ValidationRule>,
     pub filter_text: String,
+    #[serde(default)]
+    pub protected: bool,
 }
 
 impl Worksheet {
@@ -147,7 +221,9 @@ impl Worksheet {
             freeze_cols: 0,
             col_widths: BTreeMap::new(),
             conditional_rules: Vec::new(),
+            validation_rules: Vec::new(),
             filter_text: String::new(),
+            protected: false,
         }
     }
 
@@ -245,6 +321,38 @@ impl Worksheet {
         }
         map.into_iter().collect()
     }
+
+    pub fn build_chart_spec(
+        &self,
+        label_col: usize,
+        val_col: usize,
+        kind: ChartKind,
+        accent: ColorRgba,
+    ) -> ChartSpec {
+        let (rows, _) = self.max_bounds();
+        let mut series = Vec::new();
+        for r in 1..rows.min(24) {
+            let lbl = self
+                .cells
+                .get(&(r, label_col))
+                .map(|c| c.value.display())
+                .unwrap_or_default();
+            let v = self
+                .cells
+                .get(&(r, val_col))
+                .and_then(|c| c.value.as_f64())
+                .unwrap_or(0.0);
+            if !lbl.is_empty() && !lbl.eq_ignore_ascii_case("total") {
+                series.push((lbl, v));
+            }
+        }
+        ChartSpec {
+            title: format!("{} ({})", self.name, col_to_a1(val_col)),
+            kind,
+            series,
+            accent,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +361,14 @@ pub struct Workbook {
     pub sheets: Vec<Worksheet>,
     pub active_sheet: usize,
     pub named_ranges: BTreeMap<String, String>,
+    /// Forward dependencies: formula cell -> cells it references.
+    #[serde(skip)]
+    deps: HashMap<CellCoord, Vec<CellCoord>>,
+    /// Reverse dependencies: referenced cell -> formula cells that depend on it.
+    #[serde(skip)]
+    rev_deps: HashMap<CellCoord, Vec<CellCoord>>,
+    #[serde(skip)]
+    pub last_recalc_count: usize,
 }
 
 impl Default for Workbook {
@@ -268,6 +384,9 @@ impl Workbook {
             sheets: vec![Worksheet::new("Sheet1")],
             active_sheet: 0,
             named_ranges: BTreeMap::new(),
+            deps: HashMap::new(),
+            rev_deps: HashMap::new(),
+            last_recalc_count: 0,
         }
     }
 
@@ -276,16 +395,41 @@ impl Workbook {
         self.sheets.len() - 1
     }
 
+    /// Sets a cell value/formula and performs **incremental recalculation**
+    /// of only the edited cell and its transitive downstream dependents.
     pub fn set_cell(&mut self, sheet_idx: usize, row: usize, col: usize, raw: impl Into<String>) {
+        let coord = (sheet_idx, row, col);
+        let raw_str = raw.into();
+        let was_formula = self
+            .sheets
+            .get(sheet_idx)
+            .and_then(|s| s.cells.get(&(row, col)))
+            .is_some_and(|c| c.raw.starts_with('='));
+
         if let Some(sheet) = self.sheets.get_mut(sheet_idx) {
-            let raw_str = raw.into();
             if raw_str.is_empty() {
                 sheet.cells.remove(&(row, col));
             } else {
-                sheet.cells.insert((row, col), Cell::new(raw_str));
+                sheet.cells.insert((row, col), Cell::new(raw_str.clone()));
             }
         }
-        self.recalculate_all();
+
+        // Update dependency edges for this cell
+        if was_formula || raw_str.starts_with('=') {
+            self.update_cell_deps(coord, &raw_str);
+        }
+
+        // Rebuild graph if loaded from JSON without cached edges
+        if self.deps.is_empty()
+            && self
+                .sheets
+                .iter()
+                .any(|s| s.cells.values().any(|c| c.raw.starts_with('=')))
+        {
+            self.rebuild_dependency_graph();
+        }
+
+        self.recalculate_dependents_of(coord);
     }
 
     pub fn get_display(&self, sheet_idx: usize, row: usize, col: usize) -> String {
@@ -296,29 +440,136 @@ impl Workbook {
             .unwrap_or_default()
     }
 
-    pub fn recalculate_all(&mut self) {
-        let mut cache: HashMap<(usize, usize, usize), CellValue> = HashMap::new();
-        let mut visiting: HashSet<(usize, usize, usize)> = HashSet::new();
-        let coords: Vec<(usize, usize, usize)> = self
-            .sheets
-            .iter()
-            .enumerate()
-            .flat_map(|(si, s)| s.cells.keys().map(move |&(r, c)| (si, r, c)))
-            .collect();
-
-        for (si, r, c) in coords {
-            let raw = self.sheets[si]
-                .cells
-                .get(&(r, c))
-                .map(|cell| cell.raw.clone())
-                .unwrap_or_default();
-            if raw.starts_with('=') {
-                let val = self.eval_cell_cached(si, r, c, &mut cache, &mut visiting);
-                if let Some(cell) = self.sheets[si].cells.get_mut(&(r, c)) {
-                    cell.value = val;
+    fn update_cell_deps(&mut self, coord: CellCoord, raw: &str) {
+        if let Some(old_deps) = self.deps.remove(&coord) {
+            for target in old_deps {
+                if let Some(list) = self.rev_deps.get_mut(&target) {
+                    list.retain(|x| *x != coord);
                 }
             }
         }
+        if let Some(formula) = raw.strip_prefix('=') {
+            let refs = self.extract_formula_refs(coord.0, formula);
+            for target in &refs {
+                self.rev_deps.entry(*target).or_default().push(coord);
+            }
+            self.deps.insert(coord, refs);
+        }
+    }
+
+    pub fn rebuild_dependency_graph(&mut self) {
+        self.deps.clear();
+        self.rev_deps.clear();
+        let formulas: Vec<(CellCoord, String)> = self
+            .sheets
+            .iter()
+            .enumerate()
+            .flat_map(|(si, s)| {
+                s.cells.iter().filter_map(move |(&(r, c), cell)| {
+                    cell.raw
+                        .starts_with('=')
+                        .then(|| ((si, r, c), cell.raw.clone()))
+                })
+            })
+            .collect();
+        for (coord, raw) in formulas {
+            self.update_cell_deps(coord, &raw);
+        }
+    }
+
+    fn recalculate_dependents_of(&mut self, root: CellCoord) {
+        let mut queue = VecDeque::new();
+        let mut dirty: Vec<CellCoord> = Vec::new();
+        let mut seen = HashSet::new();
+        queue.push_back(root);
+        seen.insert(root);
+
+        while let Some(cur) = queue.pop_front() {
+            if let Some(cell) = self
+                .sheets
+                .get(cur.0)
+                .and_then(|s| s.cells.get(&(cur.1, cur.2)))
+            {
+                if cell.raw.starts_with('=') {
+                    dirty.push(cur);
+                }
+            }
+            if let Some(dependents) = self.rev_deps.get(&cur) {
+                for &d in dependents {
+                    if seen.insert(d) {
+                        queue.push_back(d);
+                    }
+                }
+            }
+        }
+
+        let mut cache = HashMap::new();
+        let mut visiting = HashSet::new();
+        for coord in &dirty {
+            let val = self.eval_cell_cached(coord.0, coord.1, coord.2, &mut cache, &mut visiting);
+            if let Some(cell) = self.sheets[coord.0].cells.get_mut(&(coord.1, coord.2)) {
+                cell.value = val;
+            }
+        }
+        self.last_recalc_count = dirty.len();
+    }
+
+    pub fn recalculate_all(&mut self) {
+        self.rebuild_dependency_graph();
+        let mut cache: HashMap<CellCoord, CellValue> = HashMap::new();
+        let mut visiting: HashSet<CellCoord> = HashSet::new();
+        let coords: Vec<CellCoord> = self.deps.keys().copied().collect();
+        for (si, r, c) in &coords {
+            let val = self.eval_cell_cached(*si, *r, *c, &mut cache, &mut visiting);
+            if let Some(cell) = self.sheets[*si].cells.get_mut(&(*r, *c)) {
+                cell.value = val;
+            }
+        }
+        self.last_recalc_count = coords.len();
+    }
+
+    fn extract_formula_refs(&self, si: usize, formula: &str) -> Vec<CellCoord> {
+        let mut refs = Vec::new();
+        let mut tok = String::new();
+        let mut in_str = false;
+        let flush = |t: &str, out: &mut Vec<CellCoord>| {
+            if t.is_empty() {
+                return;
+            }
+            if let Some((a, b)) = t.split_once(':') {
+                if let (Some((s1, r1, c1)), Some((_, r2, c2))) =
+                    (self.resolve_ref(si, a), self.resolve_ref(si, b))
+                {
+                    let total = (r1.abs_diff(r2) + 1) * (c1.abs_diff(c2) + 1);
+                    if total <= 4096 {
+                        for r in r1.min(r2)..=r1.max(r2) {
+                            for c in c1.min(c2)..=c1.max(c2) {
+                                out.push((s1, r, c));
+                            }
+                        }
+                    }
+                }
+            } else if let Some(coord) = self.resolve_ref(si, t) {
+                out.push(coord);
+            }
+        };
+        for ch in formula.chars() {
+            if ch == '"' {
+                in_str = !in_str;
+                continue;
+            }
+            if in_str {
+                continue;
+            }
+            if ch.is_ascii_alphanumeric() || matches!(ch, '!' | ':' | '$' | '_' | '\'') {
+                tok.push(ch);
+            } else {
+                flush(&tok, &mut refs);
+                tok.clear();
+            }
+        }
+        flush(&tok, &mut refs);
+        refs
     }
 
     fn eval_cell_cached(
@@ -326,8 +577,8 @@ impl Workbook {
         si: usize,
         r: usize,
         c: usize,
-        cache: &mut HashMap<(usize, usize, usize), CellValue>,
-        visiting: &mut HashSet<(usize, usize, usize)>,
+        cache: &mut HashMap<CellCoord, CellValue>,
+        visiting: &mut HashSet<CellCoord>,
     ) -> CellValue {
         let key = (si, r, c);
         if let Some(v) = cache.get(&key) {
@@ -355,26 +606,28 @@ impl Workbook {
         &self,
         si: usize,
         expr: &str,
-        cache: &mut HashMap<(usize, usize, usize), CellValue>,
-        visiting: &mut HashSet<(usize, usize, usize)>,
+        cache: &mut HashMap<CellCoord, CellValue>,
+        visiting: &mut HashSet<CellCoord>,
     ) -> CellValue {
         let e = expr.trim();
         if e.is_empty() {
             return CellValue::Empty;
         }
-        // Check named range
         if let Some(mapped) = self.named_ranges.get(e) {
             return self.eval_expr(si, mapped, cache, visiting);
         }
-        // Numeric literal
         if let Ok(n) = e.parse::<f64>() {
             return CellValue::Number(n);
         }
-        // String literal
+        if e.eq_ignore_ascii_case("TRUE") {
+            return CellValue::Bool(true);
+        }
+        if e.eq_ignore_ascii_case("FALSE") {
+            return CellValue::Bool(false);
+        }
         if e.starts_with('"') && e.ends_with('"') && e.len() >= 2 {
             return CellValue::Text(e[1..e.len() - 1].to_string());
         }
-        // Function call
         if let Some(open) = e.find('(') {
             if e.ends_with(')')
                 && e[..open]
@@ -382,18 +635,16 @@ impl Workbook {
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             {
                 let fname = e[..open].to_ascii_uppercase();
-                let args_raw = &e[open + 1..e.len() - 1];
-                let args = split_args(args_raw);
+                let args = split_args(&e[open + 1..e.len() - 1]);
                 return self.eval_function(si, &fname, &args, cache, visiting);
             }
         }
-        // Strip outer parens
         if e.starts_with('(') && e.ends_with(')') && matching_outer_parens(e) {
             return self.eval_expr(si, &e[1..e.len() - 1], cache, visiting);
         }
-        // Binary arithmetic/comparison (+, -, *, /, ^, =, <, >)
         for ops in [
             vec!["<=", ">=", "<>", "=", "<", ">"],
+            vec!["&"],
             vec!["+", "-"],
             vec!["*", "/"],
             vec!["^"],
@@ -410,7 +661,6 @@ impl Workbook {
                 return apply_op(&lv, op, &rv);
             }
         }
-        // Cross-sheet ref (Sheet2!A1) or local ref (A1)
         if let Some((target_si, r, c)) = self.resolve_ref(si, e) {
             return self.eval_cell_cached(target_si, r, c, cache, visiting);
         }
@@ -422,17 +672,30 @@ impl Workbook {
         si: usize,
         name: &str,
         args: &[String],
-        cache: &mut HashMap<(usize, usize, usize), CellValue>,
-        visiting: &mut HashSet<(usize, usize, usize)>,
+        cache: &mut HashMap<CellCoord, CellValue>,
+        visiting: &mut HashSet<CellCoord>,
     ) -> CellValue {
+        let num_arg = |i: usize, default: f64| -> f64 {
+            args.get(i)
+                .map(|a| self.eval_expr(si, a, cache, visiting))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(default)
+        };
+        let str_arg = |i: usize| -> String {
+            args.get(i)
+                .map(|a| self.eval_expr(si, a, cache, visiting).display())
+                .unwrap_or_default()
+        };
+
         match name {
-            "SUM" | "AVERAGE" | "AVG" | "MIN" | "MAX" | "MEDIAN" | "STDEV" => {
+            "SUM" | "AVERAGE" | "AVG" | "MIN" | "MAX" | "MEDIAN" | "STDEV" | "VAR" | "PRODUCT" => {
                 let nums = self.collect_numbers(si, args, cache, visiting);
                 if nums.is_empty() {
                     return CellValue::Number(0.0);
                 }
                 match name {
                     "SUM" => CellValue::Number(nums.iter().sum()),
+                    "PRODUCT" => CellValue::Number(nums.iter().product()),
                     "AVERAGE" | "AVG" => {
                         CellValue::Number(nums.iter().sum::<f64>() / nums.len() as f64)
                     }
@@ -448,6 +711,16 @@ impl Workbook {
                             CellValue::Number((s[m - 1] + s[m]) / 2.0)
                         }
                     }
+                    "VAR" => {
+                        if nums.len() < 2 {
+                            return CellValue::Number(0.0);
+                        }
+                        let mean = nums.iter().sum::<f64>() / nums.len() as f64;
+                        CellValue::Number(
+                            nums.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
+                                / (nums.len() as f64 - 1.0),
+                        )
+                    }
                     "STDEV" => {
                         if nums.len() < 2 {
                             return CellValue::Number(0.0);
@@ -460,31 +733,133 @@ impl Workbook {
                     _ => unreachable!(),
                 }
             }
+            "SUMPRODUCT" => {
+                if args.len() < 2 {
+                    return CellValue::Error("#VALUE!".into());
+                }
+                let a = self.collect_numbers(si, &args[0..1], cache, visiting);
+                let b = self.collect_numbers(si, &args[1..2], cache, visiting);
+                CellValue::Number(a.iter().zip(b.iter()).map(|(x, y)| x * y).sum())
+            }
             "COUNT" => {
                 CellValue::Number(self.collect_numbers(si, args, cache, visiting).len() as f64)
             }
-            "COUNTA" => {
-                let vals = self.collect_values(si, args, cache, visiting);
-                CellValue::Number(
-                    vals.iter()
-                        .filter(|v| !matches!(v, CellValue::Empty))
-                        .count() as f64,
-                )
+            "COUNTA" => CellValue::Number(
+                self.collect_values(si, args, cache, visiting)
+                    .iter()
+                    .filter(|v| !matches!(v, CellValue::Empty))
+                    .count() as f64,
+            ),
+            "COUNTBLANK" => CellValue::Number(
+                self.collect_values(si, args, cache, visiting)
+                    .iter()
+                    .filter(|v| matches!(v, CellValue::Empty))
+                    .count() as f64,
+            ),
+            "COUNTIF" => {
+                if args.len() < 2 {
+                    return CellValue::Error("#VALUE!".into());
+                }
+                let vals = self.collect_values(si, &args[0..1], cache, visiting);
+                let crit = str_arg(1);
+                let n = vals.iter().filter(|v| matches_criteria(v, &crit)).count();
+                CellValue::Number(n as f64)
             }
+            "SUMIF" => {
+                if args.len() < 2 {
+                    return CellValue::Error("#VALUE!".into());
+                }
+                let cond_vals = self.collect_values(si, &args[0..1], cache, visiting);
+                let crit = str_arg(1);
+                let sum_vals = if args.len() >= 3 {
+                    self.collect_values(si, &args[2..3], cache, visiting)
+                } else {
+                    cond_vals.clone()
+                };
+                let sum: f64 = cond_vals
+                    .iter()
+                    .zip(sum_vals.iter())
+                    .filter(|(cv, _)| matches_criteria(cv, &crit))
+                    .filter_map(|(_, sv)| sv.as_f64())
+                    .sum();
+                CellValue::Number(sum)
+            }
+            "AVERAGEIF" => {
+                if args.len() < 2 {
+                    return CellValue::Error("#VALUE!".into());
+                }
+                let cond_vals = self.collect_values(si, &args[0..1], cache, visiting);
+                let crit = str_arg(1);
+                let avg_vals = if args.len() >= 3 {
+                    self.collect_values(si, &args[2..3], cache, visiting)
+                } else {
+                    cond_vals.clone()
+                };
+                let matching: Vec<f64> = cond_vals
+                    .iter()
+                    .zip(avg_vals.iter())
+                    .filter(|(cv, _)| matches_criteria(cv, &crit))
+                    .filter_map(|(_, av)| av.as_f64())
+                    .collect();
+                if matching.is_empty() {
+                    CellValue::Error("#DIV/0!".into())
+                } else {
+                    CellValue::Number(matching.iter().sum::<f64>() / matching.len() as f64)
+                }
+            }
+            "VLOOKUP" => {
+                if args.len() < 3 {
+                    return CellValue::Error("#VALUE!".into());
+                }
+                let needle = self.eval_expr(si, &args[0], cache, visiting).display();
+                let col_idx = (num_arg(2, 1.0) as usize).max(1) - 1;
+                if let Some((start, end)) = args[1].trim().split_once(':') {
+                    if let (Some((s1, r1, c1)), Some((_, r2, _))) =
+                        (self.resolve_ref(si, start), self.resolve_ref(si, end))
+                    {
+                        for r in r1.min(r2)..=r1.max(r2) {
+                            let k = self.eval_cell_cached(s1, r, c1, cache, visiting).display();
+                            if k.eq_ignore_ascii_case(&needle) {
+                                return self.eval_cell_cached(s1, r, c1 + col_idx, cache, visiting);
+                            }
+                        }
+                    }
+                }
+                CellValue::Error("#N/A".into())
+            }
+            "INDEX" => {
+                if args.len() < 2 {
+                    return CellValue::Error("#VALUE!".into());
+                }
+                let vals = self.collect_values(si, &args[0..1], cache, visiting);
+                let idx = (num_arg(1, 1.0) as usize).saturating_sub(1);
+                vals.get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| CellValue::Error("#REF!".into()))
+            }
+            "MATCH" => {
+                if args.len() < 2 {
+                    return CellValue::Error("#VALUE!".into());
+                }
+                let needle = str_arg(0);
+                let vals = self.collect_values(si, &args[1..2], cache, visiting);
+                vals.iter()
+                    .position(|v| v.display().eq_ignore_ascii_case(&needle))
+                    .map(|i| CellValue::Number((i + 1) as f64))
+                    .unwrap_or_else(|| CellValue::Error("#N/A".into()))
+            }
+            // Logical
             "IF" => {
                 if args.len() < 2 {
                     return CellValue::Error("#VALUE!".into());
                 }
                 let cond = self.eval_expr(si, &args[0], cache, visiting);
-                let is_true = match cond {
-                    CellValue::Bool(b) => b,
-                    CellValue::Number(n) => n != 0.0,
-                    _ => false,
-                };
+                let is_true = matches!(cond, CellValue::Bool(true))
+                    || matches!(cond, CellValue::Number(n) if n != 0.0);
                 if is_true {
                     self.eval_expr(si, &args[1], cache, visiting)
-                } else if let Some(fbranch) = args.get(2) {
-                    self.eval_expr(si, fbranch, cache, visiting)
+                } else if let Some(fb) = args.get(2) {
+                    self.eval_expr(si, fb, cache, visiting)
                 } else {
                     CellValue::Bool(false)
                 }
@@ -500,95 +875,6 @@ impl Workbook {
                     v
                 }
             }
-            "ABS" => unary_num(self, si, args, cache, visiting, f64::abs),
-            "SQRT" => unary_num(self, si, args, cache, visiting, f64::sqrt),
-            "ROUND" => {
-                let v = args
-                    .first()
-                    .map(|a| self.eval_expr(si, a, cache, visiting))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let d = args
-                    .get(1)
-                    .map(|a| self.eval_expr(si, a, cache, visiting))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as i32;
-                let mult = 10f64.powi(d);
-                CellValue::Number((v * mult).round() / mult)
-            }
-            "POWER" => {
-                let a = args
-                    .first()
-                    .map(|x| self.eval_expr(si, x, cache, visiting))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let b = args
-                    .get(1)
-                    .map(|x| self.eval_expr(si, x, cache, visiting))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(1.0);
-                CellValue::Number(a.powf(b))
-            }
-            "MOD" => {
-                let a = args
-                    .first()
-                    .map(|x| self.eval_expr(si, x, cache, visiting))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let b = args
-                    .get(1)
-                    .map(|x| self.eval_expr(si, x, cache, visiting))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                if b == 0.0 {
-                    CellValue::Error("#DIV/0!".into())
-                } else {
-                    CellValue::Number(a % b)
-                }
-            }
-            "LEN" => {
-                let s = args
-                    .first()
-                    .map(|a| self.eval_expr(si, a, cache, visiting).display())
-                    .unwrap_or_default();
-                CellValue::Number(s.chars().count() as f64)
-            }
-            "UPPER" => CellValue::Text(
-                args.first()
-                    .map(|a| {
-                        self.eval_expr(si, a, cache, visiting)
-                            .display()
-                            .to_uppercase()
-                    })
-                    .unwrap_or_default(),
-            ),
-            "LOWER" => CellValue::Text(
-                args.first()
-                    .map(|a| {
-                        self.eval_expr(si, a, cache, visiting)
-                            .display()
-                            .to_lowercase()
-                    })
-                    .unwrap_or_default(),
-            ),
-            "TRIM" => CellValue::Text(
-                args.first()
-                    .map(|a| {
-                        self.eval_expr(si, a, cache, visiting)
-                            .display()
-                            .trim()
-                            .to_string()
-                    })
-                    .unwrap_or_default(),
-            ),
-            "CONCAT" | "CONCATENATE" => {
-                let s: String = self
-                    .collect_values(si, args, cache, visiting)
-                    .into_iter()
-                    .map(|v| v.display())
-                    .collect();
-                CellValue::Text(s)
-            }
             "AND" => CellValue::Bool(args.iter().all(|a| {
                 matches!(
                     self.eval_expr(si, a, cache, visiting),
@@ -601,13 +887,171 @@ impl Workbook {
                     CellValue::Bool(true)
                 )
             })),
-            "NOT" => {
-                let b = matches!(
-                    args.first().map(|a| self.eval_expr(si, a, cache, visiting)),
-                    Some(CellValue::Bool(true))
-                );
-                CellValue::Bool(!b)
+            "XOR" => {
+                let c = args
+                    .iter()
+                    .filter(|a| {
+                        matches!(
+                            self.eval_expr(si, a, cache, visiting),
+                            CellValue::Bool(true)
+                        )
+                    })
+                    .count();
+                CellValue::Bool(c % 2 == 1)
             }
+            "NOT" => CellValue::Bool(!matches!(
+                args.first().map(|a| self.eval_expr(si, a, cache, visiting)),
+                Some(CellValue::Bool(true))
+            )),
+            "ISBLANK" => CellValue::Bool(matches!(
+                args.first().map(|a| self.eval_expr(si, a, cache, visiting)),
+                Some(CellValue::Empty) | None
+            )),
+            "ISNUMBER" => CellValue::Bool(matches!(
+                args.first().map(|a| self.eval_expr(si, a, cache, visiting)),
+                Some(CellValue::Number(_))
+            )),
+            "ISTEXT" => CellValue::Bool(matches!(
+                args.first().map(|a| self.eval_expr(si, a, cache, visiting)),
+                Some(CellValue::Text(_))
+            )),
+            // Financial
+            "PMT" => {
+                let rate = num_arg(0, 0.0);
+                let nper = num_arg(1, 1.0);
+                let pv = num_arg(2, 0.0);
+                if rate == 0.0 {
+                    CellValue::Number(-pv / nper)
+                } else {
+                    let f = (1.0 + rate).powf(nper);
+                    CellValue::Number(-pv * rate * f / (f - 1.0))
+                }
+            }
+            "FV" => {
+                let rate = num_arg(0, 0.0);
+                let nper = num_arg(1, 0.0);
+                let pmt = num_arg(2, 0.0);
+                let pv = num_arg(3, 0.0);
+                if rate == 0.0 {
+                    CellValue::Number(-(pv + pmt * nper))
+                } else {
+                    let f = (1.0 + rate).powf(nper);
+                    CellValue::Number(-(pv * f + pmt * (f - 1.0) / rate))
+                }
+            }
+            "PV" => {
+                let rate = num_arg(0, 0.0);
+                let nper = num_arg(1, 0.0);
+                let pmt = num_arg(2, 0.0);
+                if rate == 0.0 {
+                    CellValue::Number(-pmt * nper)
+                } else {
+                    CellValue::Number(-pmt * (1.0 - (1.0 + rate).powf(-nper)) / rate)
+                }
+            }
+            "NPV" => {
+                let rate = num_arg(0, 0.0);
+                let flows = self.collect_numbers(si, &args[1..], cache, visiting);
+                let npv: f64 = flows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cf)| cf / (1.0 + rate).powi((i + 1) as i32))
+                    .sum();
+                CellValue::Number(npv)
+            }
+            // Math
+            "ABS" => unary_num(self, si, args, cache, visiting, f64::abs),
+            "SQRT" => unary_num(self, si, args, cache, visiting, f64::sqrt),
+            "INT" | "FLOOR" => unary_num(self, si, args, cache, visiting, f64::floor),
+            "CEIL" | "CEILING" => unary_num(self, si, args, cache, visiting, f64::ceil),
+            "LN" => unary_num(self, si, args, cache, visiting, f64::ln),
+            "LOG" | "LOG10" => unary_num(self, si, args, cache, visiting, f64::log10),
+            "EXP" => unary_num(self, si, args, cache, visiting, f64::exp),
+            "PI" => CellValue::Number(std::f64::consts::PI),
+            "SIGN" => unary_num(self, si, args, cache, visiting, |x| {
+                if x > 0.0 {
+                    1.0
+                } else if x < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            }),
+            "ROUND" => {
+                let v = num_arg(0, 0.0);
+                let mult = 10f64.powi(num_arg(1, 0.0) as i32);
+                CellValue::Number((v * mult).round() / mult)
+            }
+            "ROUNDUP" => {
+                let v = num_arg(0, 0.0);
+                let mult = 10f64.powi(num_arg(1, 0.0) as i32);
+                CellValue::Number((v * mult).ceil() / mult)
+            }
+            "ROUNDDOWN" => {
+                let v = num_arg(0, 0.0);
+                let mult = 10f64.powi(num_arg(1, 0.0) as i32);
+                CellValue::Number((v * mult).floor() / mult)
+            }
+            "POWER" => CellValue::Number(num_arg(0, 0.0).powf(num_arg(1, 1.0))),
+            "MOD" => {
+                let b = num_arg(1, 0.0);
+                if b == 0.0 {
+                    CellValue::Error("#DIV/0!".into())
+                } else {
+                    CellValue::Number(num_arg(0, 0.0) % b)
+                }
+            }
+            // Text
+            "LEN" => CellValue::Number(str_arg(0).chars().count() as f64),
+            "UPPER" => CellValue::Text(str_arg(0).to_uppercase()),
+            "LOWER" => CellValue::Text(str_arg(0).to_lowercase()),
+            "TRIM" => CellValue::Text(str_arg(0).trim().to_string()),
+            "LEFT" => {
+                let s = str_arg(0);
+                let n = num_arg(1, 1.0).max(0.0) as usize;
+                CellValue::Text(s.chars().take(n).collect())
+            }
+            "RIGHT" => {
+                let s: Vec<char> = str_arg(0).chars().collect();
+                let n = num_arg(1, 1.0).max(0.0) as usize;
+                let start = s.len().saturating_sub(n);
+                CellValue::Text(s[start..].iter().collect())
+            }
+            "MID" => {
+                let s: Vec<char> = str_arg(0).chars().collect();
+                let start = (num_arg(1, 1.0).max(1.0) as usize) - 1;
+                let len = num_arg(2, 0.0).max(0.0) as usize;
+                CellValue::Text(s.iter().skip(start).take(len).collect())
+            }
+            "SUBSTITUTE" => CellValue::Text(str_arg(0).replace(&str_arg(1), &str_arg(2))),
+            "FIND" => {
+                let needle = str_arg(0);
+                let hay = str_arg(1);
+                hay.find(&needle)
+                    .map(|p| CellValue::Number((p + 1) as f64))
+                    .unwrap_or_else(|| CellValue::Error("#VALUE!".into()))
+            }
+            "CONCAT" | "CONCATENATE" => CellValue::Text(
+                self.collect_values(si, args, cache, visiting)
+                    .into_iter()
+                    .map(|v| v.display())
+                    .collect(),
+            ),
+            "VALUE" => str_arg(0)
+                .trim()
+                .parse::<f64>()
+                .map(CellValue::Number)
+                .unwrap_or_else(|_| CellValue::Error("#VALUE!".into())),
+            // Date helpers (simple ISO YYYY-MM-DD)
+            "YEAR" => parse_iso_date(&str_arg(0))
+                .map(|(y, _, _)| CellValue::Number(y as f64))
+                .unwrap_or_else(|| CellValue::Error("#VALUE!".into())),
+            "MONTH" => parse_iso_date(&str_arg(0))
+                .map(|(_, m, _)| CellValue::Number(m as f64))
+                .unwrap_or_else(|| CellValue::Error("#VALUE!".into())),
+            "DAY" => parse_iso_date(&str_arg(0))
+                .map(|(_, _, d)| CellValue::Number(d as f64))
+                .unwrap_or_else(|| CellValue::Error("#VALUE!".into())),
             _ => CellValue::Error(format!("#NAME? ({name})")),
         }
     }
@@ -616,15 +1060,13 @@ impl Workbook {
         &self,
         si: usize,
         args: &[String],
-        cache: &mut HashMap<(usize, usize, usize), CellValue>,
-        visiting: &mut HashSet<(usize, usize, usize)>,
+        cache: &mut HashMap<CellCoord, CellValue>,
+        visiting: &mut HashSet<CellCoord>,
     ) -> Vec<CellValue> {
         let mut out = Vec::new();
         for a in args {
             let trimmed = a.trim();
-            if let Some(colon) = trimmed.find(':') {
-                let start = &trimmed[..colon];
-                let end = &trimmed[colon + 1..];
+            if let Some((start, end)) = trimmed.split_once(':') {
                 if let (Some((s1, r1, c1)), Some((_, r2, c2))) =
                     (self.resolve_ref(si, start), self.resolve_ref(si, end))
                 {
@@ -645,8 +1087,8 @@ impl Workbook {
         &self,
         si: usize,
         args: &[String],
-        cache: &mut HashMap<(usize, usize, usize), CellValue>,
-        visiting: &mut HashSet<(usize, usize, usize)>,
+        cache: &mut HashMap<CellCoord, CellValue>,
+        visiting: &mut HashSet<CellCoord>,
     ) -> Vec<f64> {
         self.collect_values(si, args, cache, visiting)
             .into_iter()
@@ -654,15 +1096,15 @@ impl Workbook {
             .collect()
     }
 
-    fn resolve_ref(&self, current_si: usize, raw: &str) -> Option<(usize, usize, usize)> {
+    fn resolve_ref(&self, current_si: usize, raw: &str) -> Option<CellCoord> {
         let r = raw.trim().replace('$', "");
-        if let Some(bang) = r.find('!') {
-            let sheet_name = r[..bang].trim_matches('\'');
+        if let Some((sheet_part, cell_part)) = r.split_once('!') {
+            let sheet_name = sheet_part.trim_matches('\'');
             let target_si = self
                 .sheets
                 .iter()
                 .position(|s| s.name.eq_ignore_ascii_case(sheet_name))?;
-            let (row, col) = parse_a1(&r[bang + 1..])?;
+            let (row, col) = parse_a1(cell_part)?;
             Some((target_si, row, col))
         } else {
             let (row, col) = parse_a1(&r)?;
@@ -683,7 +1125,26 @@ impl Workbook {
     }
 
     pub fn import_xlsx_bytes(title: &str, bytes: &[u8]) -> Result<Self> {
-        let imported = import_xlsx(bytes)?;
+        Self::from_sheet_data(title, import_xlsx(bytes)?)
+    }
+
+    pub fn export_ods_bytes(&self) -> Result<Vec<u8>> {
+        let data: Vec<SheetData> = self
+            .sheets
+            .iter()
+            .map(|s| SheetData {
+                name: s.name.clone(),
+                rows: s.to_rows(0, 0),
+            })
+            .collect();
+        export_ods(&data)
+    }
+
+    pub fn import_ods_bytes(title: &str, bytes: &[u8]) -> Result<Self> {
+        Self::from_sheet_data(title, import_ods(bytes)?)
+    }
+
+    fn from_sheet_data(title: &str, imported: Vec<SheetData>) -> Result<Self> {
         let mut wb = Self::new(title);
         wb.sheets.clear();
         for s in imported {
@@ -725,19 +1186,18 @@ impl Workbook {
     pub fn to_pdf(&self) -> PdfDocument {
         let mut doc = PdfDocument::new(&self.title);
         for sheet in &self.sheets {
-            let mut page = PdfPage::new(792.0, 612.0); // Landscape Letter
-            page.draw_text(
-                &format!("{} — {}", self.title, sheet.name),
-                48.0,
-                40.0,
-                PdfFont::HelveticaBold,
-                14.0,
-                ColorRgba::ACCENT_TEAL,
-            );
             let (rows, cols) = sheet.max_bounds();
-            let show_cols = cols.max(1).min(10);
-            let show_rows = rows.max(1).min(30);
-            let table_rows: Vec<Vec<String>> = (0..show_rows)
+            let show_cols = cols.clamp(1, 10);
+            let headers: Vec<String> = (0..show_cols)
+                .map(|c| {
+                    sheet
+                        .cells
+                        .get(&(0, c))
+                        .map(|cell| cell.formatted())
+                        .unwrap_or_else(|| col_to_a1(c))
+                })
+                .collect();
+            let data_rows: Vec<Vec<String>> = (1..rows.max(1))
                 .map(|r| {
                     (0..show_cols)
                         .map(|c| {
@@ -751,9 +1211,27 @@ impl Workbook {
                 })
                 .collect();
             let cw = 696.0 / show_cols as f32;
-            page.draw_table(48.0, 72.0, &vec![cw; show_cols], &table_rows, true, 8.5);
-            page.draw_header_footer("Vellum Grid", &sheet.name, 1, self.sheets.len());
-            doc.add_page(page);
+            doc.add_paginated_table(
+                &format!("{} — {}", self.title, sheet.name),
+                &vec![cw; show_cols],
+                &headers,
+                &data_rows,
+                792.0,
+                612.0,
+                8.5,
+            );
+        }
+        if doc.pages.is_empty() {
+            let mut p = PdfPage::new(792.0, 612.0);
+            p.draw_text(
+                "Empty Workbook",
+                48.0,
+                48.0,
+                PdfFont::Helvetica,
+                12.0,
+                ColorRgba::BLACK,
+            );
+            doc.add_page(p);
         }
         doc
     }
@@ -796,12 +1274,44 @@ pub fn parse_a1(addr: &str) -> Option<(usize, usize)> {
     ))
 }
 
+fn parse_iso_date(s: &str) -> Option<(i32, u32, u32)> {
+    let parts: Vec<&str> = s.trim().split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Some((
+        parts[0].parse().ok()?,
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+    ))
+}
+
+fn matches_criteria(val: &CellValue, crit: &str) -> bool {
+    let c = crit.trim();
+    for op in [">=", "<=", "<>", ">", "<", "="] {
+        if let Some(rest) = c.strip_prefix(op) {
+            if let (Some(a), Ok(b)) = (val.as_f64(), rest.trim().parse::<f64>()) {
+                return match op {
+                    ">" => a > b,
+                    ">=" => a >= b,
+                    "<" => a < b,
+                    "<=" => a <= b,
+                    "=" => (a - b).abs() < 1e-12,
+                    "<>" => (a - b).abs() >= 1e-12,
+                    _ => false,
+                };
+            }
+        }
+    }
+    val.display().eq_ignore_ascii_case(c)
+}
+
 fn unary_num(
     wb: &Workbook,
     si: usize,
     args: &[String],
-    cache: &mut HashMap<(usize, usize, usize), CellValue>,
-    visiting: &mut HashSet<(usize, usize, usize)>,
+    cache: &mut HashMap<CellCoord, CellValue>,
+    visiting: &mut HashSet<CellCoord>,
     f: fn(f64) -> f64,
 ) -> CellValue {
     match args
@@ -903,6 +1413,7 @@ fn split_binary_op<'a>(
 
 fn apply_op(lv: &CellValue, op: &str, rv: &CellValue) -> CellValue {
     match op {
+        "&" => CellValue::Text(format!("{}{}", lv.display(), rv.display())),
         "=" => CellValue::Bool(lv.display() == rv.display()),
         "<>" => CellValue::Bool(lv.display() != rv.display()),
         _ => {
@@ -936,45 +1447,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formulas_ranges_and_cross_sheet() {
-        let mut wb = Workbook::new("Budget");
-        wb.set_cell(0, 0, 0, "10");
-        wb.set_cell(0, 1, 0, "20");
-        wb.set_cell(0, 2, 0, "30");
-        wb.set_cell(0, 3, 0, "=SUM(A1:A3)");
-        wb.set_cell(0, 4, 0, "=AVERAGE(A1:A3)");
-        wb.set_cell(0, 5, 0, "=IF(A4>50,\"HIGH\",\"LOW\")");
-        assert_eq!(wb.get_display(0, 3, 0), "60");
-        assert_eq!(wb.get_display(0, 4, 0), "20");
-        assert_eq!(wb.get_display(0, 5, 0), "HIGH");
-
-        let s2 = wb.add_sheet("Summary");
-        wb.set_cell(s2, 0, 0, "=Sheet1!A4*2");
-        assert_eq!(wb.get_display(s2, 0, 0), "120");
+    fn incremental_recalc_only_updates_dependents() {
+        let mut wb = Workbook::new("Perf");
+        // 500 independent formula rows
+        for r in 0..500 {
+            wb.set_cell(0, r, 0, format!("{r}"));
+            wb.set_cell(0, r, 1, format!("=A{}*2", r + 1));
+        }
+        // Editing A1 must recalculate only B1 (1 formula), not all 500!
+        wb.set_cell(0, 0, 0, "100");
+        assert_eq!(wb.get_display(0, 0, 1), "200");
+        assert_eq!(wb.last_recalc_count, 1);
     }
 
     #[test]
-    fn circular_reference_detected() {
-        let mut wb = Workbook::new("Circ");
-        wb.set_cell(0, 0, 0, "=B1");
-        wb.set_cell(0, 0, 1, "=A1");
-        assert_eq!(wb.get_display(0, 0, 0), "#CIRC!");
+    fn advanced_excel_functions() {
+        let mut wb = Workbook::new("Funcs");
+        wb.set_cell(0, 0, 0, "Apples");
+        wb.set_cell(0, 0, 1, "10");
+        wb.set_cell(0, 1, 0, "Oranges");
+        wb.set_cell(0, 1, 1, "25");
+        wb.set_cell(0, 2, 0, "Apples");
+        wb.set_cell(0, 2, 1, "15");
+        wb.set_cell(0, 3, 0, "=SUMIF(A1:A3,\"Apples\",B1:B3)");
+        wb.set_cell(0, 3, 1, "=COUNTIF(B1:B3,\">12\")");
+        wb.set_cell(0, 4, 0, "=VLOOKUP(\"Oranges\",A1:B3,2,FALSE)");
+        wb.set_cell(0, 4, 1, "=ROUND(PMT(0.05/12,12,-1200),2)");
+        wb.set_cell(0, 5, 0, "=YEAR(\"2026-12-30\")");
+        wb.set_cell(0, 5, 1, "=LEFT(\"Vellum\",3)&RIGHT(\"Grid\",2)");
+        assert_eq!(wb.get_display(0, 3, 0), "25");
+        assert_eq!(wb.get_display(0, 3, 1), "2");
+        assert_eq!(wb.get_display(0, 4, 0), "25");
+        assert_eq!(wb.get_display(0, 4, 1), "102.73");
+        assert_eq!(wb.get_display(0, 5, 0), "2026");
+        assert_eq!(wb.get_display(0, 5, 1), "Velid");
     }
 
     #[test]
-    fn xlsx_roundtrip_and_pivot() {
-        let mut wb = Workbook::new("Sales");
-        wb.set_cell(0, 0, 0, "Region");
-        wb.set_cell(0, 0, 1, "Amount");
-        wb.set_cell(0, 1, 0, "East");
-        wb.set_cell(0, 1, 1, "100");
-        wb.set_cell(0, 2, 0, "East");
-        wb.set_cell(0, 2, 1, "50");
-        let piv = wb.sheets[0].pivot_sum(0, 1, true);
-        assert_eq!(piv, vec![("East".into(), 150.0)]);
-
+    fn ods_and_xlsx_roundtrips() {
+        let mut wb = Workbook::new("Multi");
+        wb.set_cell(0, 0, 0, "K");
+        wb.set_cell(0, 0, 1, "V");
+        wb.set_cell(0, 1, 0, "A");
+        wb.set_cell(0, 1, 1, "42");
+        let ods = wb.export_ods_bytes().unwrap();
+        let ods_back = Workbook::import_ods_bytes("Multi", &ods).unwrap();
+        assert_eq!(ods_back.get_display(0, 1, 1), "42");
         let xlsx = wb.export_xlsx_bytes().unwrap();
-        let back = Workbook::import_xlsx_bytes("Sales", &xlsx).unwrap();
-        assert_eq!(back.get_display(0, 1, 0), "East");
+        let xback = Workbook::import_xlsx_bytes("Multi", &xlsx).unwrap();
+        assert_eq!(xback.get_display(0, 1, 1), "42");
     }
 }

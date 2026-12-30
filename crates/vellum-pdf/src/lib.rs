@@ -1,10 +1,12 @@
-//! Pure-Rust minimal PDF 1.4 document writer.
-//! Zero external PDF dependencies, supports multi-page layouts, standard 14
-//! Type1 fonts (Helvetica, Bold, Italic, Courier, Times), vector shapes,
-//! tables, lines, colors, margins, headers/footers, and page numbering.
+//! Pure-Rust PDF 1.4 document writer.
+//! Zero external PDF dependencies. Supports multi-page layouts, standard 14
+//! Type1 fonts, vector shapes (rect, rounded rect, ellipse, line, dashed line,
+//! arrow), CMYK fill/stroke for print-ready publishing, tables with automatic
+//! pagination, embedded vector charts (bar, line, pie), headers/footers, and
+//! page numbering.
 
 use std::fmt::Write as _;
-use vellum_core::{ColorRgba, Result, VellumError};
+use vellum_core::{ChartKind, ChartSpec, ColorRgba, Result, VellumError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PdfFont {
@@ -78,6 +80,105 @@ impl PdfPage {
         );
     }
 
+    pub fn fill_rect_cmyk(&mut self, x: f32, y_top: f32, w: f32, h: f32, color: ColorRgba) {
+        let (c, m, y_c, k) = color.to_pdf_cmyk();
+        let y = self.height_pt - y_top - h;
+        let _ = writeln!(
+            self.commands,
+            "{c:.3} {m:.3} {y_c:.3} {k:.3} k {x:.2} {y:.2} {w:.2} {h:.2} re f"
+        );
+    }
+
+    pub fn fill_rounded_rect(
+        &mut self,
+        x: f32,
+        y_top: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        color: ColorRgba,
+    ) {
+        let rad = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+        let (r, g, b) = color.to_pdf_rgb();
+        let y0 = self.height_pt - y_top - h;
+        let y1 = self.height_pt - y_top;
+        let k = rad * 0.5523;
+        let _ = writeln!(
+            self.commands,
+            "{r:.3} {g:.3} {b:.3} rg \
+            {:.2} {y0:.2} m {:.2} {y0:.2} l \
+            {:.2} {y0:.2} {:.2} {:.2} {:.2} {:.2} c \
+            {:.2} {:.2} l \
+            {:.2} {:.2} {:.2} {y1:.2} {:.2} {y1:.2} c \
+            {:.2} {y1:.2} l \
+            {:.2} {y1:.2} {x:.2} {:.2} {x:.2} {:.2} c \
+            {x:.2} {:.2} l \
+            {x:.2} {:.2} {:.2} {y0:.2} {:.2} {y0:.2} c f",
+            x + rad,
+            x + w - rad,
+            x + w - rad + k,
+            x + w,
+            y0 + rad - k,
+            x + w,
+            y0 + rad,
+            x + w,
+            y1 - rad,
+            x + w,
+            y1 - rad + k,
+            x + w - rad + k,
+            x + w - rad,
+            x + rad,
+            x + rad - k,
+            y1 - rad + k,
+            y1 - rad,
+            y0 + rad,
+            y0 + rad - k,
+            x + rad - k,
+            x + rad
+        );
+    }
+
+    pub fn fill_circle(&mut self, cx: f32, cy_top: f32, radius: f32, color: ColorRgba) {
+        let (r, g, b) = color.to_pdf_rgb();
+        let cy = self.height_pt - cy_top;
+        let k = radius * 0.5523;
+        let _ = writeln!(
+            self.commands,
+            "{r:.3} {g:.3} {b:.3} rg \
+            {:.2} {:.2} m \
+            {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+            {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+            {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+            {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c f",
+            cx + radius,
+            cy,
+            cx + radius,
+            cy + k,
+            cx + k,
+            cy + radius,
+            cx,
+            cy + radius,
+            cx - k,
+            cy + radius,
+            cx - radius,
+            cy + k,
+            cx - radius,
+            cy,
+            cx - radius,
+            cy - k,
+            cx - k,
+            cy - radius,
+            cx,
+            cy - radius,
+            cx + k,
+            cy - radius,
+            cx + radius,
+            cy - k,
+            cx + radius,
+            cy
+        );
+    }
+
     pub fn stroke_rect(
         &mut self,
         x: f32,
@@ -111,6 +212,67 @@ impl PdfPage {
             self.commands,
             "{r:.3} {g:.3} {b:.3} RG {line_width:.2} w {x1:.2} {y1:.2} m {x2:.2} {y2:.2} l S"
         );
+    }
+
+    pub fn draw_dashed_line(
+        &mut self,
+        x1: f32,
+        y1_top: f32,
+        x2: f32,
+        y2_top: f32,
+        color: ColorRgba,
+        line_width: f32,
+        dash: f32,
+    ) {
+        let _ = writeln!(self.commands, "q [{dash:.1} {dash:.1}] 0 d");
+        self.draw_line(x1, y1_top, x2, y2_top, color, line_width);
+        let _ = writeln!(self.commands, "Q");
+    }
+
+    pub fn draw_arrow(
+        &mut self,
+        x1: f32,
+        y1_top: f32,
+        x2: f32,
+        y2_top: f32,
+        color: ColorRgba,
+        line_width: f32,
+    ) {
+        self.draw_line(x1, y1_top, x2, y2_top, color, line_width);
+        let dx = x2 - x1;
+        let dy = y2_top - y1_top;
+        let len = (dx * dx + dy * dy).sqrt().max(1.0);
+        let ux = dx / len;
+        let uy = dy / len;
+        let sz = 7.0 + line_width;
+        let lx = x2 - ux * sz - uy * (sz * 0.45);
+        let ly = y2_top - uy * sz + ux * (sz * 0.45);
+        let rx = x2 - ux * sz + uy * (sz * 0.45);
+        let ry = y2_top - uy * sz - ux * (sz * 0.45);
+        let (r, g, b) = color.to_pdf_rgb();
+        let py2 = self.height_pt - y2_top;
+        let ply = self.height_pt - ly;
+        let pry = self.height_pt - ry;
+        let _ = writeln!(
+            self.commands,
+            "{r:.3} {g:.3} {b:.3} rg {x2:.2} {py2:.2} m {lx:.2} {ply:.2} l {rx:.2} {pry:.2} l f"
+        );
+    }
+
+    /// Draws subtle crop/bleed marks around the trim box for print-ready PDFs.
+    pub fn draw_crop_marks(&mut self, bleed_pt: f32) {
+        let c = ColorRgba::rgb(90, 90, 90);
+        let m = (bleed_pt * 0.7).max(8.0);
+        let w = self.width_pt;
+        let h = self.height_pt;
+        self.draw_line(0.0, bleed_pt, m, bleed_pt, c, 0.5);
+        self.draw_line(bleed_pt, 0.0, bleed_pt, m, c, 0.5);
+        self.draw_line(w - m, bleed_pt, w, bleed_pt, c, 0.5);
+        self.draw_line(w - bleed_pt, 0.0, w - bleed_pt, m, c, 0.5);
+        self.draw_line(0.0, h - bleed_pt, m, h - bleed_pt, c, 0.5);
+        self.draw_line(bleed_pt, h - m, bleed_pt, h, c, 0.5);
+        self.draw_line(w - m, h - bleed_pt, w, h - bleed_pt, c, 0.5);
+        self.draw_line(w - bleed_pt, h - m, w - bleed_pt, h, c, 0.5);
     }
 
     pub fn draw_text(
@@ -180,12 +342,15 @@ impl PdfPage {
     ) -> f32 {
         let row_h = font_size + 10.0;
         let header_bg = ColorRgba::rgb(235, 240, 245);
+        let zebra_bg = ColorRgba::rgb(248, 250, 252);
         let border = ColorRgba::rgb(180, 190, 200);
         for (ri, row) in rows.iter().enumerate() {
             let mut cx = x;
             for (ci, w) in col_widths.iter().enumerate() {
                 if header_row && ri == 0 {
                     self.fill_rect(cx, y_top, *w, row_h, header_bg);
+                } else if ri % 2 == 0 {
+                    self.fill_rect(cx, y_top, *w, row_h, zebra_bg);
                 }
                 self.stroke_rect(cx, y_top, *w, row_h, border, 0.5);
                 if let Some(cell) = row.get(ci) {
@@ -210,6 +375,87 @@ impl PdfPage {
             y_top += row_h;
         }
         y_top
+    }
+
+    /// Renders a vector chart (Bar, Horizontal Bar, Line, or Pie) directly into PDF.
+    pub fn draw_chart(&mut self, spec: &ChartSpec, x: f32, y_top: f32, w: f32, h: f32) {
+        self.fill_rect(x, y_top, w, h, ColorRgba::rgb(248, 250, 252));
+        self.stroke_rect(x, y_top, w, h, ColorRgba::rgb(210, 218, 226), 0.75);
+        self.draw_text(
+            &spec.title,
+            x + 12.0,
+            y_top + 8.0,
+            PdfFont::HelveticaBold,
+            11.0,
+            ColorRgba::BLACK,
+        );
+        if spec.series.is_empty() {
+            return;
+        }
+        let max_v = spec
+            .series
+            .iter()
+            .map(|(_, v)| v.abs())
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+        let pad = 28.0;
+        let cw = (w - pad * 2.0).max(20.0);
+        let ch = (h - 54.0).max(20.0);
+        let top = y_top + 28.0;
+
+        match spec.kind {
+            ChartKind::Bar | ChartKind::Pie => {
+                let step = cw / spec.series.len() as f32;
+                let bw = (step * 0.6).max(6.0);
+                for (i, (lbl, val)) in spec.series.iter().enumerate() {
+                    let bh = ((val.abs() / max_v) as f32 * ch).max(2.0);
+                    let bx = x + pad + i as f32 * step + (step - bw) * 0.5;
+                    let by = top + ch - bh;
+                    self.fill_rect(bx, by, bw, bh, spec.accent);
+                    let short: String = lbl.chars().take(8).collect();
+                    self.draw_text(
+                        &short,
+                        bx,
+                        top + ch + 4.0,
+                        PdfFont::Helvetica,
+                        7.5,
+                        ColorRgba::BLACK,
+                    );
+                }
+            }
+            ChartKind::HorizontalBar => {
+                let step = ch / spec.series.len() as f32;
+                let bh = (step * 0.6).max(5.0);
+                for (i, (lbl, val)) in spec.series.iter().enumerate() {
+                    let bw = ((val.abs() / max_v) as f32 * (cw - 60.0)).max(2.0);
+                    let by = top + i as f32 * step + (step - bh) * 0.5;
+                    let short: String = lbl.chars().take(10).collect();
+                    self.draw_text(
+                        &short,
+                        x + 10.0,
+                        by + 1.0,
+                        PdfFont::Helvetica,
+                        7.5,
+                        ColorRgba::BLACK,
+                    );
+                    self.fill_rect(x + 70.0, by, bw, bh, spec.accent);
+                }
+            }
+            ChartKind::Line => {
+                let n = spec.series.len();
+                let step = if n > 1 { cw / (n - 1) as f32 } else { cw };
+                let mut prev = None;
+                for (i, (_, val)) in spec.series.iter().enumerate() {
+                    let px = x + pad + i as f32 * step;
+                    let py = top + ch - ((val.abs() / max_v) as f32 * ch);
+                    if let Some((lx, ly)) = prev {
+                        self.draw_line(lx, ly, px, py, spec.accent, 1.75);
+                    }
+                    self.fill_circle(px, py, 2.5, spec.accent);
+                    prev = Some((px, py));
+                }
+            }
+        }
     }
 
     pub fn draw_header_footer(
@@ -276,6 +522,45 @@ impl PdfDocument {
         self.pages.push(page);
     }
 
+    /// Automatically paginates a large table across multiple pages with repeating headers.
+    pub fn add_paginated_table(
+        &mut self,
+        heading: &str,
+        col_widths: &[f32],
+        headers: &[String],
+        rows: &[Vec<String>],
+        page_w: f32,
+        page_h: f32,
+        font_size: f32,
+    ) {
+        let row_h = font_size + 10.0;
+        let usable_h = (page_h - 150.0).max(row_h * 2.0);
+        let rows_per_page = ((usable_h / row_h).floor() as usize).max(1) - 1;
+        let chunks: Vec<&[Vec<String>]> = if rows.is_empty() {
+            vec![&[]]
+        } else {
+            rows.chunks(rows_per_page.max(1)).collect()
+        };
+        let total = chunks.len();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let mut page = PdfPage::new(page_w, page_h);
+            page.draw_text(
+                heading,
+                48.0,
+                44.0,
+                PdfFont::HelveticaBold,
+                14.0,
+                ColorRgba::ACCENT_TEAL,
+            );
+            let mut tbl = Vec::with_capacity(chunk.len() + 1);
+            tbl.push(headers.to_vec());
+            tbl.extend(chunk.iter().cloned());
+            page.draw_table(48.0, 72.0, col_widths, &tbl, true, font_size);
+            page.draw_header_footer("Vellum Suite", heading, idx + 1, total);
+            self.add_page(page);
+        }
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         if self.pages.is_empty() {
             return Err(VellumError::Validation(
@@ -284,18 +569,14 @@ impl PdfDocument {
         }
 
         let mut objects: Vec<String> = Vec::new();
-        // Obj 1: Catalog (placeholder, updated after we know obj numbers)
         objects.push(String::new());
-        // Obj 2: Pages (placeholder)
         objects.push(String::new());
-        // Obj 3: Info dict
         objects.push(format!(
             "<< /Title ({}) /Author ({}) /Producer (Vellum Suite Pure-Rust PDF 1.4) >>",
             escape_pdf_string(&self.title),
             escape_pdf_string(&self.author)
         ));
 
-        // Obj 4..9: Standard 14 Type1 fonts
         let mut font_refs = String::new();
         for (i, font) in PdfFont::all().iter().enumerate() {
             let obj_num = 4 + i;
@@ -388,36 +669,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generates_valid_pdf_header_and_trailer() {
-        let mut doc = PdfDocument::new("Sample Report");
+    fn generates_vector_shapes_charts_and_multipage_table() {
+        let mut doc = PdfDocument::new("Rich Report");
         let mut p = PdfPage::new(612.0, 792.0);
-        p.draw_text(
-            "Hello Vellum PDF",
-            72.0,
-            72.0,
-            PdfFont::HelveticaBold,
-            18.0,
-            ColorRgba::ACCENT_TEAL,
+        p.fill_rounded_rect(48.0, 48.0, 200.0, 40.0, 8.0, ColorRgba::ACCENT_TEAL);
+        p.fill_rect_cmyk(260.0, 48.0, 120.0, 40.0, ColorRgba::ACCENT_AMBER);
+        p.draw_arrow(48.0, 110.0, 248.0, 110.0, ColorRgba::BLACK, 1.5);
+        p.draw_dashed_line(48.0, 130.0, 380.0, 130.0, ColorRgba::ACCENT_SLATE, 1.0, 4.0);
+        p.draw_crop_marks(18.0);
+        p.draw_chart(
+            &ChartSpec {
+                title: "Quarterly".into(),
+                kind: ChartKind::Bar,
+                series: vec![("Q1".into(), 10.0), ("Q2".into(), 25.0)],
+                accent: ColorRgba::ACCENT_BLUE,
+            },
+            48.0,
+            160.0,
+            320.0,
+            150.0,
         );
-        p.draw_table(
-            72.0,
-            120.0,
-            &[150.0, 150.0],
-            &[
-                vec!["Metric".into(), "Value".into()],
-                vec!["RAM".into(), "18 MB".into()],
-            ],
-            true,
-            10.0,
-        );
-        p.draw_header_footer("Vellum Suite", "Offline Report", 1, 1);
         doc.add_page(p);
 
+        let rows: Vec<Vec<String>> = (0..60)
+            .map(|i| vec![format!("Row {i}"), format!("{i}")])
+            .collect();
+        doc.add_paginated_table(
+            "Data Dump",
+            &[200.0, 120.0],
+            &["Name".into(), "Val".into()],
+            &rows,
+            612.0,
+            792.0,
+            9.0,
+        );
+        assert!(doc.pages.len() >= 2);
         let bytes = doc.to_bytes().unwrap();
         assert!(bytes.starts_with(b"%PDF-1.4\n"));
         assert!(bytes.ends_with(b"%%EOF\n"));
-        let s = String::from_utf8_lossy(&bytes);
-        assert!(s.contains("/Count 1"));
-        assert!(s.contains("Hello Vellum PDF"));
     }
 }

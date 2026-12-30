@@ -1,10 +1,12 @@
-//! Vellum Mail — Offline-first email queue/archive, calendar, contacts, and tasks.
+//! Vellum Mail — Offline-first email archive (EML/MBOX import/export), search,
+//! attachments, calendar, contacts, tasks & reminders.
 //! Note: External SMTP/IMAP delivery requires network connectivity; all drafts,
 //! queues, archives, calendar events, contacts, and tasks work 100% offline.
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use vellum_core::{ColorRgba, SuitePreferences};
+use vellum_formats::{EmailRecord, export_eml, export_mbox, import_eml, import_mbox};
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
     apply_vellum_theme, draw_app_header, draw_status_bar, pick_open_file, pick_save_file,
@@ -19,7 +21,10 @@ struct MailMessage {
     subject: String,
     body: String,
     date: String,
+    #[serde(default)]
+    attachments: Vec<String>,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Contact {
     name: String,
@@ -27,12 +32,14 @@ struct Contact {
     phone: String,
     org: String,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CalEvent {
     date: String,
     time: String,
     title: String,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TaskItem {
     done: bool,
@@ -51,26 +58,42 @@ struct MailStore {
 impl MailStore {
     fn sample() -> Self {
         Self {
-            messages: vec![
-                MailMessage { folder: "Inbox".into(), from: "team@local".into(), to: "you@local".into(), subject: "Welcome to Vellum Mail (Offline)".into(), body: "Your local inbox, drafts, outbox queue, calendar, contacts, and tasks are stored on disk. Configure SMTP/IMAP later if you wish to sync online.".into(), date: "2026-12-30".into() },
-            ],
-            contacts: vec![
-                Contact { name: "Asha Rao".into(), email: "asha@example.local".into(), phone: "+91 00000 00000".into(), org: "Vellum Studio".into() },
-            ],
-            events: vec![
-                CalEvent { date: "2026-12-31".into(), time: "10:00".into(), title: "Release Retrospective".into() },
-            ],
-            tasks: vec![
-                TaskItem { done: false, due: "2027-01-02".into(), title: "Review offline backup rotation".into() },
-            ],
+            messages: vec![MailMessage {
+                folder: "Inbox".into(),
+                from: "team@local".into(),
+                to: "you@local".into(),
+                subject: "Welcome to Vellum Mail (Offline)".into(),
+                body: "Your local inbox, drafts, outbox queue, EML/MBOX archives, calendar, contacts, and tasks work 100% offline.".into(),
+                date: "2026-12-30".into(),
+                attachments: vec![],
+            }],
+            contacts: vec![Contact { name: "Asha Rao".into(), email: "asha@example.local".into(), phone: "+91 00000 00000".into(), org: "Vellum Studio".into() }],
+            events: vec![CalEvent { date: "2026-12-31".into(), time: "10:00".into(), title: "Release Retrospective".into() }],
+            tasks: vec![TaskItem { done: false, due: "2027-01-02".into(), title: "Review offline backup rotation".into() }],
         }
+    }
+
+    fn to_email_records(&self) -> Vec<EmailRecord> {
+        self.messages
+            .iter()
+            .map(|m| EmailRecord {
+                from: m.from.clone(),
+                to: m.to.clone(),
+                subject: m.subject.clone(),
+                date: m.date.clone(),
+                message_id: String::new(),
+                body: m.body.clone(),
+                attachments: m.attachments.clone(),
+            })
+            .collect()
     }
 }
 
 struct MailApp {
     store: MailStore,
-    tab: u8, // 0=Mail, 1=Calendar, 2=Contacts, 3=Tasks
+    tab: u8,
     folder: String,
+    search: String,
     sel_msg: usize,
     compose_to: String,
     compose_subject: String,
@@ -90,6 +113,7 @@ impl MailApp {
             store: MailStore::sample(),
             tab: 0,
             folder: "Inbox".into(),
+            search: String::new(),
             sel_msg: 0,
             compose_to: String::new(),
             compose_subject: String::new(),
@@ -120,7 +144,7 @@ impl eframe::App for MailApp {
                 apply_vellum_theme(&ctx, self.prefs.theme, accent);
             }
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open .vmal...").clicked() {
                         if let Some(p) = pick_open_file("Vellum Mail", &["vmal", "json"]) {
@@ -137,11 +161,84 @@ impl eframe::App for MailApp {
                         }
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("Import .eml...").clicked() {
+                        if let Some(p) = pick_open_file("EML", &["eml"]) {
+                            if let Ok(raw) = std::fs::read_to_string(&p) {
+                                let r = import_eml(&raw);
+                                self.store.messages.push(MailMessage {
+                                    folder: "Inbox".into(),
+                                    from: r.from,
+                                    to: r.to,
+                                    subject: r.subject,
+                                    body: r.body,
+                                    date: r.date,
+                                    attachments: r.attachments,
+                                });
+                                self.status = "Imported EML".into();
+                            }
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Import .mbox...").clicked() {
+                        if let Some(p) = pick_open_file("MBOX", &["mbox"]) {
+                            if let Ok(raw) = std::fs::read_to_string(&p) {
+                                let imported = import_mbox(&raw);
+                                let n = imported.len();
+                                for r in imported {
+                                    self.store.messages.push(MailMessage {
+                                        folder: "Archive".into(),
+                                        from: r.from,
+                                        to: r.to,
+                                        subject: r.subject,
+                                        body: r.body,
+                                        date: r.date,
+                                        attachments: r.attachments,
+                                    });
+                                }
+                                self.status = format!("Imported {n} message(s) from MBOX");
+                            }
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Export Selected .eml...").clicked() {
+                        if let (Some(m), Some(p)) = (
+                            self.store.messages.get(self.sel_msg),
+                            pick_save_file("EML", &["eml"], "message.eml"),
+                        ) {
+                            let rec = EmailRecord {
+                                from: m.from.clone(),
+                                to: m.to.clone(),
+                                subject: m.subject.clone(),
+                                date: m.date.clone(),
+                                message_id: String::new(),
+                                body: m.body.clone(),
+                                attachments: m.attachments.clone(),
+                            };
+                            let _ = std::fs::write(&p, export_eml(&rec));
+                            self.status = "Exported EML".into();
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Export All .mbox...").clicked() {
+                        if let Some(p) = pick_save_file("MBOX", &["mbox"], "archive.mbox") {
+                            let _ = std::fs::write(&p, export_mbox(&self.store.to_email_records()));
+                            self.status = "Exported MBOX archive".into();
+                        }
+                        ui.close();
+                    }
                 });
                 ui.selectable_value(&mut self.tab, 0, "Mail");
                 ui.selectable_value(&mut self.tab, 1, "Calendar");
                 ui.selectable_value(&mut self.tab, 2, "Contacts");
                 ui.selectable_value(&mut self.tab, 3, "Tasks");
+                let open_tasks = self.store.tasks.iter().filter(|t| !t.done).count();
+                if open_tasks > 0 {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(217, 119, 6),
+                        format!("{open_tasks} reminder(s)"),
+                    );
+                }
             });
         });
 
@@ -166,24 +263,33 @@ impl eframe::App for MailApp {
                             self.folder = f.into();
                         }
                     }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text("Search mail...")
+                            .desired_width(180.0),
+                    );
                 });
                 ui.separator();
-                let list: Vec<_> = self
-                    .store
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.folder == self.folder)
-                    .collect();
-                for (idx, m) in &list {
+                let q = self.search.to_lowercase();
+                for (idx, m) in self.store.messages.iter().enumerate() {
+                    if m.folder != self.folder && q.is_empty() {
+                        continue;
+                    }
+                    if !q.is_empty()
+                        && !m.subject.to_lowercase().contains(&q)
+                        && !m.body.to_lowercase().contains(&q)
+                        && !m.from.to_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
                     if ui
                         .selectable_label(
-                            *idx == self.sel_msg,
+                            idx == self.sel_msg,
                             format!("{} — {} ({})", m.subject, m.from, m.date),
                         )
                         .clicked()
                     {
-                        self.sel_msg = *idx;
+                        self.sel_msg = idx;
                     }
                 }
                 if let Some(msg) = self.store.messages.get(self.sel_msg) {
@@ -194,6 +300,9 @@ impl eframe::App for MailApp {
                         msg.from, msg.to, msg.date
                     ));
                     ui.label(&msg.body);
+                    if !msg.attachments.is_empty() {
+                        ui.small(format!("Attachments: {}", msg.attachments.join(", ")));
+                    }
                 }
                 ui.separator();
                 ui.heading("Compose (Local Draft / Outbox Queue)");
@@ -219,6 +328,7 @@ impl eframe::App for MailApp {
                             subject: std::mem::take(&mut self.compose_subject),
                             body: std::mem::take(&mut self.compose_body),
                             date: "2026-12-30".into(),
+                            attachments: vec![],
                         });
                         self.status = "Saved to local Drafts".into();
                     }
@@ -230,6 +340,7 @@ impl eframe::App for MailApp {
                             subject: std::mem::take(&mut self.compose_subject),
                             body: std::mem::take(&mut self.compose_body),
                             date: "2026-12-30".into(),
+                            attachments: vec![],
                         });
                         self.status = "Queued locally (no network sent)".into();
                     }
@@ -304,7 +415,7 @@ impl eframe::App for MailApp {
 fn main() -> eframe::Result<()> {
     run_vellum_app(
         "Vellum Mail — Offline Mail, Calendar & Tasks",
-        [1100.0, 700.0],
+        [1120.0, 720.0],
         |cc| Box::new(MailApp::new(cc)),
     )
 }
