@@ -376,7 +376,7 @@ impl eframe::App for DeckApp {
         });
 
         egui::Panel::left("deck_slides")
-            .default_width(180.0)
+            .default_size(180.0)
             .show_inside(ui, |ui| {
                 ui.heading("Slides");
                 for i in 0..self.deck.slides.len() {

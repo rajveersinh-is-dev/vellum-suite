@@ -284,7 +284,7 @@ impl eframe::App for NoteApp {
         });
 
         egui::Panel::left("note_sections")
-            .default_width(165.0)
+            .default_size(165.0)
             .show_inside(ui, |ui| {
                 ui.heading("Sections");
                 for (i, s) in self.nb.sections.iter().enumerate() {
@@ -314,7 +314,7 @@ impl eframe::App for NoteApp {
             });
 
         egui::Panel::left("note_pages")
-            .default_width(195.0)
+            .default_size(195.0)
             .show_inside(ui, |ui| {
                 if !self.search.trim().is_empty() {
                     ui.heading("Search Results");

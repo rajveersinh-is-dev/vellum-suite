@@ -383,7 +383,7 @@ impl eframe::App for FlowApp {
         });
 
         egui::Panel::right("flow_props")
-            .default_width(220.0)
+            .default_size(220.0)
             .show_inside(ui, |ui| {
                 ui.heading("Node Properties");
                 if let Some(n) = self.diag.nodes.get_mut(self.sel_node) {

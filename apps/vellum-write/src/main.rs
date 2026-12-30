@@ -443,7 +443,7 @@ impl eframe::App for WriteApp {
 
         if self.inspector_tab != 0 {
             egui::Panel::right("write_inspector")
-                .default_width(275.0)
+                .default_size(275.0)
                 .show_inside(ui, |ui| match self.inspector_tab {
                     1 => {
                         ui.heading("Find & Replace");

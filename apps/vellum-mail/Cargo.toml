@@ -8,6 +8,7 @@ description = "Vellum Mail: offline-first email queue, calendar, contacts, and t
 [dependencies]
 vellum-core.workspace = true
 vellum-storage.workspace = true
+vellum-formats.workspace = true
 vellum-ui.workspace = true
 serde.workspace = true
 eframe.workspace = true

@@ -256,7 +256,7 @@ impl eframe::App for PressApp {
         });
 
         egui::Panel::right("press_props")
-            .default_width(250.0)
+            .default_size(250.0)
             .show_inside(ui, |ui| {
                 ui.heading("Frame Inspector");
                 if let Some(frame) = self.pub_.pages[self.active_page].get_mut(self.sel_frame) {

@@ -255,7 +255,7 @@ impl eframe::App for BaseApp {
         });
 
         egui::Panel::left("base_nav")
-            .default_width(200.0)
+            .default_size(200.0)
             .show_inside(ui, |ui| {
                 ui.heading("Tables");
                 for name in self.db.unique_table_names() {

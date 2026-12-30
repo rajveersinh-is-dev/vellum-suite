@@ -423,7 +423,7 @@ impl eframe::App for GridApp {
 
         if self.show_chart || self.show_pivot {
             egui::Panel::right("grid_side")
-                .default_width(290.0)
+                .default_size(290.0)
                 .show_inside(ui, |ui| {
                     let sheet = &self.wb.sheets[self.wb.active_sheet];
                     if self.show_chart {
