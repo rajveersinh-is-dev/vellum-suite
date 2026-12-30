@@ -37,7 +37,8 @@ pub fn apply_vellum_theme(ctx: &egui::Context, mode: ThemeMode, accent: ColorRgb
     visuals.hyperlink_color = acc;
     visuals.widgets.active.bg_fill = acc;
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
-    visuals.corner_radius = egui::CornerRadius::same(4);
+    visuals.window_corner_radius = egui::CornerRadius::same(6);
+    visuals.menu_corner_radius = egui::CornerRadius::same(6);
     ctx.set_visuals(visuals);
 }
 
