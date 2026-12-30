@@ -675,17 +675,21 @@ impl Workbook {
         cache: &mut HashMap<CellCoord, CellValue>,
         visiting: &mut HashSet<CellCoord>,
     ) -> CellValue {
-        let num_arg = |i: usize, default: f64| -> f64 {
-            args.get(i)
-                .map(|a| self.eval_expr(si, a, cache, visiting))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(default)
-        };
-        let str_arg = |i: usize| -> String {
-            args.get(i)
-                .map(|a| self.eval_expr(si, a, cache, visiting).display())
-                .unwrap_or_default()
-        };
+        macro_rules! num_arg {
+            ($i:expr, $def:expr) => {
+                args.get($i)
+                    .map(|a| self.eval_expr(si, a, cache, visiting))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or($def)
+            };
+        }
+        macro_rules! str_arg {
+            ($i:expr) => {
+                args.get($i)
+                    .map(|a| self.eval_expr(si, a, cache, visiting).display())
+                    .unwrap_or_default()
+            };
+        }
 
         match name {
             "SUM" | "AVERAGE" | "AVG" | "MIN" | "MAX" | "MEDIAN" | "STDEV" | "VAR" | "PRODUCT" => {
@@ -761,7 +765,7 @@ impl Workbook {
                     return CellValue::Error("#VALUE!".into());
                 }
                 let vals = self.collect_values(si, &args[0..1], cache, visiting);
-                let crit = str_arg(1);
+                let crit = str_arg!(1);
                 let n = vals.iter().filter(|v| matches_criteria(v, &crit)).count();
                 CellValue::Number(n as f64)
             }
@@ -770,7 +774,7 @@ impl Workbook {
                     return CellValue::Error("#VALUE!".into());
                 }
                 let cond_vals = self.collect_values(si, &args[0..1], cache, visiting);
-                let crit = str_arg(1);
+                let crit = str_arg!(1);
                 let sum_vals = if args.len() >= 3 {
                     self.collect_values(si, &args[2..3], cache, visiting)
                 } else {
@@ -789,7 +793,7 @@ impl Workbook {
                     return CellValue::Error("#VALUE!".into());
                 }
                 let cond_vals = self.collect_values(si, &args[0..1], cache, visiting);
-                let crit = str_arg(1);
+                let crit = str_arg!(1);
                 let avg_vals = if args.len() >= 3 {
                     self.collect_values(si, &args[2..3], cache, visiting)
                 } else {
@@ -812,7 +816,7 @@ impl Workbook {
                     return CellValue::Error("#VALUE!".into());
                 }
                 let needle = self.eval_expr(si, &args[0], cache, visiting).display();
-                let col_idx = (num_arg(2, 1.0) as usize).max(1) - 1;
+                let col_idx = (num_arg!(2, 1.0) as usize).max(1) - 1;
                 if let Some((start, end)) = args[1].trim().split_once(':') {
                     if let (Some((s1, r1, c1)), Some((_, r2, _))) =
                         (self.resolve_ref(si, start), self.resolve_ref(si, end))
@@ -832,7 +836,7 @@ impl Workbook {
                     return CellValue::Error("#VALUE!".into());
                 }
                 let vals = self.collect_values(si, &args[0..1], cache, visiting);
-                let idx = (num_arg(1, 1.0) as usize).saturating_sub(1);
+                let idx = (num_arg!(1, 1.0) as usize).saturating_sub(1);
                 vals.get(idx)
                     .cloned()
                     .unwrap_or_else(|| CellValue::Error("#REF!".into()))
@@ -841,7 +845,7 @@ impl Workbook {
                 if args.len() < 2 {
                     return CellValue::Error("#VALUE!".into());
                 }
-                let needle = str_arg(0);
+                let needle = str_arg!(0);
                 let vals = self.collect_values(si, &args[1..2], cache, visiting);
                 vals.iter()
                     .position(|v| v.display().eq_ignore_ascii_case(&needle))
@@ -917,9 +921,9 @@ impl Workbook {
             )),
             // Financial
             "PMT" => {
-                let rate = num_arg(0, 0.0);
-                let nper = num_arg(1, 1.0);
-                let pv = num_arg(2, 0.0);
+                let rate = num_arg!(0, 0.0);
+                let nper = num_arg!(1, 1.0);
+                let pv = num_arg!(2, 0.0);
                 if rate == 0.0 {
                     CellValue::Number(-pv / nper)
                 } else {
@@ -928,10 +932,10 @@ impl Workbook {
                 }
             }
             "FV" => {
-                let rate = num_arg(0, 0.0);
-                let nper = num_arg(1, 0.0);
-                let pmt = num_arg(2, 0.0);
-                let pv = num_arg(3, 0.0);
+                let rate = num_arg!(0, 0.0);
+                let nper = num_arg!(1, 0.0);
+                let pmt = num_arg!(2, 0.0);
+                let pv = num_arg!(3, 0.0);
                 if rate == 0.0 {
                     CellValue::Number(-(pv + pmt * nper))
                 } else {
@@ -940,9 +944,9 @@ impl Workbook {
                 }
             }
             "PV" => {
-                let rate = num_arg(0, 0.0);
-                let nper = num_arg(1, 0.0);
-                let pmt = num_arg(2, 0.0);
+                let rate = num_arg!(0, 0.0);
+                let nper = num_arg!(1, 0.0);
+                let pmt = num_arg!(2, 0.0);
                 if rate == 0.0 {
                     CellValue::Number(-pmt * nper)
                 } else {
@@ -950,7 +954,7 @@ impl Workbook {
                 }
             }
             "NPV" => {
-                let rate = num_arg(0, 0.0);
+                let rate = num_arg!(0, 0.0);
                 let flows = self.collect_numbers(si, &args[1..], cache, visiting);
                 let npv: f64 = flows
                     .iter()
@@ -978,55 +982,55 @@ impl Workbook {
                 }
             }),
             "ROUND" => {
-                let v = num_arg(0, 0.0);
-                let mult = 10f64.powi(num_arg(1, 0.0) as i32);
+                let v = num_arg!(0, 0.0);
+                let mult = 10f64.powi(num_arg!(1, 0.0) as i32);
                 CellValue::Number((v * mult).round() / mult)
             }
             "ROUNDUP" => {
-                let v = num_arg(0, 0.0);
-                let mult = 10f64.powi(num_arg(1, 0.0) as i32);
+                let v = num_arg!(0, 0.0);
+                let mult = 10f64.powi(num_arg!(1, 0.0) as i32);
                 CellValue::Number((v * mult).ceil() / mult)
             }
             "ROUNDDOWN" => {
-                let v = num_arg(0, 0.0);
-                let mult = 10f64.powi(num_arg(1, 0.0) as i32);
+                let v = num_arg!(0, 0.0);
+                let mult = 10f64.powi(num_arg!(1, 0.0) as i32);
                 CellValue::Number((v * mult).floor() / mult)
             }
-            "POWER" => CellValue::Number(num_arg(0, 0.0).powf(num_arg(1, 1.0))),
+            "POWER" => CellValue::Number(num_arg!(0, 0.0).powf(num_arg!(1, 1.0))),
             "MOD" => {
-                let b = num_arg(1, 0.0);
+                let b = num_arg!(1, 0.0);
                 if b == 0.0 {
                     CellValue::Error("#DIV/0!".into())
                 } else {
-                    CellValue::Number(num_arg(0, 0.0) % b)
+                    CellValue::Number(num_arg!(0, 0.0) % b)
                 }
             }
             // Text
-            "LEN" => CellValue::Number(str_arg(0).chars().count() as f64),
-            "UPPER" => CellValue::Text(str_arg(0).to_uppercase()),
-            "LOWER" => CellValue::Text(str_arg(0).to_lowercase()),
-            "TRIM" => CellValue::Text(str_arg(0).trim().to_string()),
+            "LEN" => CellValue::Number(str_arg!(0).chars().count() as f64),
+            "UPPER" => CellValue::Text(str_arg!(0).to_uppercase()),
+            "LOWER" => CellValue::Text(str_arg!(0).to_lowercase()),
+            "TRIM" => CellValue::Text(str_arg!(0).trim().to_string()),
             "LEFT" => {
-                let s = str_arg(0);
-                let n = num_arg(1, 1.0).max(0.0) as usize;
+                let s = str_arg!(0);
+                let n = num_arg!(1, 1.0).max(0.0) as usize;
                 CellValue::Text(s.chars().take(n).collect())
             }
             "RIGHT" => {
-                let s: Vec<char> = str_arg(0).chars().collect();
-                let n = num_arg(1, 1.0).max(0.0) as usize;
+                let s: Vec<char> = str_arg!(0).chars().collect();
+                let n = num_arg!(1, 1.0).max(0.0) as usize;
                 let start = s.len().saturating_sub(n);
                 CellValue::Text(s[start..].iter().collect())
             }
             "MID" => {
-                let s: Vec<char> = str_arg(0).chars().collect();
-                let start = (num_arg(1, 1.0).max(1.0) as usize) - 1;
-                let len = num_arg(2, 0.0).max(0.0) as usize;
+                let s: Vec<char> = str_arg!(0).chars().collect();
+                let start = (num_arg!(1, 1.0).max(1.0) as usize) - 1;
+                let len = num_arg!(2, 0.0).max(0.0) as usize;
                 CellValue::Text(s.iter().skip(start).take(len).collect())
             }
-            "SUBSTITUTE" => CellValue::Text(str_arg(0).replace(&str_arg(1), &str_arg(2))),
+            "SUBSTITUTE" => CellValue::Text(str_arg!(0).replace(&str_arg!(1), &str_arg!(2))),
             "FIND" => {
-                let needle = str_arg(0);
-                let hay = str_arg(1);
+                let needle = str_arg!(0);
+                let hay = str_arg!(1);
                 hay.find(&needle)
                     .map(|p| CellValue::Number((p + 1) as f64))
                     .unwrap_or_else(|| CellValue::Error("#VALUE!".into()))
@@ -1037,19 +1041,19 @@ impl Workbook {
                     .map(|v| v.display())
                     .collect(),
             ),
-            "VALUE" => str_arg(0)
+            "VALUE" => str_arg!(0)
                 .trim()
                 .parse::<f64>()
                 .map(CellValue::Number)
                 .unwrap_or_else(|_| CellValue::Error("#VALUE!".into())),
             // Date helpers (simple ISO YYYY-MM-DD)
-            "YEAR" => parse_iso_date(&str_arg(0))
+            "YEAR" => parse_iso_date(&str_arg!(0))
                 .map(|(y, _, _)| CellValue::Number(y as f64))
                 .unwrap_or_else(|| CellValue::Error("#VALUE!".into())),
-            "MONTH" => parse_iso_date(&str_arg(0))
+            "MONTH" => parse_iso_date(&str_arg!(0))
                 .map(|(_, m, _)| CellValue::Number(m as f64))
                 .unwrap_or_else(|| CellValue::Error("#VALUE!".into())),
-            "DAY" => parse_iso_date(&str_arg(0))
+            "DAY" => parse_iso_date(&str_arg!(0))
                 .map(|(_, _, d)| CellValue::Number(d as f64))
                 .unwrap_or_else(|| CellValue::Error("#VALUE!".into())),
             _ => CellValue::Error(format!("#NAME? ({name})")),
