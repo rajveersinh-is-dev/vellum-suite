@@ -314,11 +314,13 @@ impl eframe::App for DeckApp {
                     self.dirty = true;
                 }
                 if ui.button("+ Shape").clicked() {
+                    let sx = self.deck.snap(60.0);
+                    let sy = self.deck.snap(160.0);
                     let s = &mut self.deck.slides[self.deck.active_slide];
                     s.elements.push(SlideElement {
                         id: vellum_core::next_id(),
-                        x: self.deck.snap(60.0),
-                        y: self.deck.snap(160.0),
+                        x: sx,
+                        y: sy,
                         w: 170.0,
                         h: 56.0,
                         text: "Draggable Shape".into(),
