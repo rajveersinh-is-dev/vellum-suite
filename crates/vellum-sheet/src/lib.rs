@@ -630,6 +630,7 @@ impl Workbook {
         }
         if let Some(open) = e.find('(') {
             if e.ends_with(')')
+                && matching_outer_parens(&e[open..])
                 && e[..open]
                     .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
