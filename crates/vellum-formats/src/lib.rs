@@ -88,7 +88,10 @@ pub fn audit_office_package(bytes: &[u8]) -> Result<PackageAudit> {
         let entry = archive
             .by_index(i)
             .map_err(|e| VellumError::Format(e.to_string()))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| VellumError::Format(e.to_string()))?
+            .into_owned();
         if let Err(e) = validate_archive_member_path(&name) {
             audit.warnings.push(format!("Blocked unsafe entry: {e}"));
             continue;
@@ -461,7 +464,8 @@ pub fn import_docx_package(bytes: &[u8]) -> Result<RichDocPackage> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let lname = local_name(e.name().as_ref());
+                let qn = e.name();
+                let lname = local_name(qn.as_ref());
                 match lname {
                     "tbl" => {
                         in_tbl = true;
@@ -484,7 +488,8 @@ pub fn import_docx_package(bytes: &[u8]) -> Result<RichDocPackage> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let lname = local_name(e.name().as_ref());
+                let qn = e.name();
+                let lname = local_name(qn.as_ref());
                 if lname == "br" {
                     if let Some(r) = &mut cur_run {
                         r.text.push('\n');
@@ -504,7 +509,8 @@ pub fn import_docx_package(bytes: &[u8]) -> Result<RichDocPackage> {
                 }
             }
             Ok(Event::End(e)) => {
-                let lname = local_name(e.name().as_ref());
+                let qn = e.name();
+                let lname = local_name(qn.as_ref());
                 match lname {
                     "t" => in_text = false,
                     "r" if !in_tbl => {
@@ -692,7 +698,8 @@ pub fn import_odt(bytes: &[u8]) -> Result<Vec<PlainParagraph>> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let n = e.name().as_ref();
+                let qn = e.name();
+                let n = qn.as_ref();
                 if n == "text:p" {
                     in_block = true;
                     cur.clear();
@@ -712,7 +719,8 @@ pub fn import_odt(bytes: &[u8]) -> Result<Vec<PlainParagraph>> {
             }
             Ok(Event::Text(t)) if in_block => cur.push_str(&xml_text_unescape(&t)),
             Ok(Event::End(e)) => {
-                let n = e.name().as_ref();
+                let qn = e.name();
+                let n = qn.as_ref();
                 if (n == "text:p" || n == "text:h") && in_block {
                     in_block = false;
                     let mut p = PlainParagraph::body(std::mem::take(&mut cur));
@@ -957,7 +965,8 @@ pub fn import_xlsx(bytes: &[u8]) -> Result<Vec<SheetData>> {
                 loop {
                     match r.read_event() {
                         Ok(Event::Start(e)) => {
-                            let n = local_name(e.name().as_ref());
+                            let qn = e.name();
+                            let n = local_name(qn.as_ref());
                             if n == "si" {
                                 in_si = true;
                                 cur.clear();
@@ -969,7 +978,8 @@ pub fn import_xlsx(bytes: &[u8]) -> Result<Vec<SheetData>> {
                             cur.push_str(&xml_text_unescape(&t));
                         }
                         Ok(Event::End(e)) => {
-                            let n = local_name(e.name().as_ref());
+                            let qn = e.name();
+                            let n = local_name(qn.as_ref());
                             if n == "t" {
                                 in_t = false;
                             } else if n == "si" {
@@ -1028,7 +1038,8 @@ pub fn import_xlsx(bytes: &[u8]) -> Result<Vec<SheetData>> {
         loop {
             match r.read_event() {
                 Ok(Event::Start(e)) => {
-                    let n = local_name(e.name().as_ref());
+                    let qn = e.name();
+                    let n = local_name(qn.as_ref());
                     if n == "c" {
                         cur_addr.clear();
                         cur_type.clear();
@@ -1058,7 +1069,8 @@ pub fn import_xlsx(bytes: &[u8]) -> Result<Vec<SheetData>> {
                     }
                 }
                 Ok(Event::End(e)) => {
-                    let n = local_name(e.name().as_ref());
+                    let qn = e.name();
+                    let n = local_name(qn.as_ref());
                     if n == "v" {
                         in_v = false;
                     } else if n == "t" {
@@ -1542,7 +1554,8 @@ pub fn parse_svg_elements(svg: &str) -> Vec<SvgElement> {
     loop {
         match r.read_event() {
             Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
-                let n = local_name(e.name().as_ref());
+                let qn = e.name();
+                let n = local_name(qn.as_ref());
                 match n {
                     "rect" => {
                         let (mut x, mut y, mut w, mut h) = (0.0, 0.0, 100.0, 40.0);
