@@ -361,34 +361,35 @@ impl eframe::App for WriteApp {
                     self.doc.blocks.push(DocBlock::PageBreak);
                 }
                 ui.separator();
+                let cur_tab = self.inspector_tab;
                 ui.selectable_value(
                     &mut self.inspector_tab,
-                    if self.inspector_tab == 1 { 0 } else { 1 },
+                    if cur_tab == 1 { 0 } else { 1 },
                     "Find",
                 );
                 ui.selectable_value(
                     &mut self.inspector_tab,
-                    if self.inspector_tab == 2 { 0 } else { 2 },
+                    if cur_tab == 2 { 0 } else { 2 },
                     "Lint",
                 );
                 ui.selectable_value(
                     &mut self.inspector_tab,
-                    if self.inspector_tab == 3 { 0 } else { 3 },
+                    if cur_tab == 3 { 0 } else { 3 },
                     "TOC",
                 );
                 ui.selectable_value(
                     &mut self.inspector_tab,
-                    if self.inspector_tab == 4 { 0 } else { 4 },
+                    if cur_tab == 4 { 0 } else { 4 },
                     "Review",
                 );
                 ui.selectable_value(
                     &mut self.inspector_tab,
-                    if self.inspector_tab == 5 { 0 } else { 5 },
+                    if cur_tab == 5 { 0 } else { 5 },
                     "Layout",
                 );
                 ui.selectable_value(
                     &mut self.inspector_tab,
-                    if self.inspector_tab == 6 { 0 } else { 6 },
+                    if cur_tab == 6 { 0 } else { 6 },
                     "Merge",
                 );
             });
