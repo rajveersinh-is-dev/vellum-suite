@@ -1,0 +1,15 @@
+[package]
+name = "vellum-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vellum Plan: ultra-lightweight offline project management & Gantt chart app (Project alternative)."
+
+[dependencies]
+vellum-core.workspace = true
+vellum-storage.workspace = true
+vellum-pdf.workspace = true
+vellum-ui.workspace = true
+serde.workspace = true
+eframe.workspace = true
+egui.workspace = true

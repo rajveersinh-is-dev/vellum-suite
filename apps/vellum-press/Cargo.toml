@@ -1,0 +1,15 @@
+[package]
+name = "vellum-press"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vellum Press: ultra-lightweight offline desktop publishing app (Publisher alternative)."
+
+[dependencies]
+vellum-core.workspace = true
+vellum-storage.workspace = true
+vellum-pdf.workspace = true
+vellum-ui.workspace = true
+serde.workspace = true
+eframe.workspace = true
+egui.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "vellum-form"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vellum Form: ultra-lightweight offline form builder & response manager (Forms alternative)."
+
+[dependencies]
+vellum-core.workspace = true
+vellum-storage.workspace = true
+vellum-ui.workspace = true
+serde.workspace = true
+eframe.workspace = true
+egui.workspace = true

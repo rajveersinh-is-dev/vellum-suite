@@ -1,0 +1,12 @@
+[package]
+name = "vellum-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Atomic file saving, crash recovery, backup rotation, and pure-Rust relational SQL database engine for Vellum Suite."
+
+[dependencies]
+vellum-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

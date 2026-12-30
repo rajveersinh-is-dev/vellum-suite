@@ -1,0 +1,16 @@
+[package]
+name = "vellum-flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vellum Flow: ultra-lightweight offline diagramming and flowchart app (Visio alternative)."
+
+[dependencies]
+vellum-core.workspace = true
+vellum-storage.workspace = true
+vellum-formats.workspace = true
+vellum-pdf.workspace = true
+vellum-ui.workspace = true
+serde.workspace = true
+eframe.workspace = true
+egui.workspace = true

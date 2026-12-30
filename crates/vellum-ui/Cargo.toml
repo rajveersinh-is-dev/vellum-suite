@@ -1,0 +1,12 @@
+[package]
+name = "vellum-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared egui/eframe shell, Light/Dark themes, accent palettes, status bars, native file dialogs, and chart widgets for Vellum Suite."
+
+[dependencies]
+vellum-core.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true

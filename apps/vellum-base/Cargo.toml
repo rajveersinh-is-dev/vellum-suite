@@ -1,0 +1,14 @@
+[package]
+name = "vellum-base"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vellum Base: ultra-lightweight offline relational database manager (Access alternative)."
+
+[dependencies]
+vellum-core.workspace = true
+vellum-storage.workspace = true
+vellum-pdf.workspace = true
+vellum-ui.workspace = true
+eframe.workspace = true
+egui.workspace = true

@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vellum-core",
+    "crates/vellum-storage",
+    "crates/vellum-pdf",
+    "crates/vellum-formats",
+    "crates/vellum-doc",
+    "crates/vellum-sheet",
+    "crates/vellum-deck",
+    "crates/vellum-ui",
+    "apps/vellum-write",
+    "apps/vellum-grid",
+    "apps/vellum-deck",
+    "apps/vellum-base",
+    "apps/vellum-note",
+    "apps/vellum-press",
+    "apps/vellum-flow",
+    "apps/vellum-plan",
+    "apps/vellum-mail",
+    "apps/vellum-form",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+vellum-core = { path = "crates/vellum-core" }
+vellum-storage = { path = "crates/vellum-storage" }
+vellum-pdf = { path = "crates/vellum-pdf" }
+vellum-formats = { path = "crates/vellum-formats" }
+vellum-doc = { path = "crates/vellum-doc" }
+vellum-sheet = { path = "crates/vellum-sheet" }
+vellum-deck-engine = { path = "crates/vellum-deck" }
+vellum-ui = { path = "crates/vellum-ui" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+quick-xml = "0.43"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "clipboard", "accesskit", "x11", "wayland"] }
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release-small]
+inherits = "release"
+lto = true

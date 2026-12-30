@@ -1,0 +1,12 @@
+[package]
+name = "vellum-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe import/export codecs for DOCX, XLSX, PPTX, ODT, ODS, RTF, TXT, CSV, and SVG."
+
+[dependencies]
+vellum-core.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+serde.workspace = true

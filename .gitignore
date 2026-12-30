@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+*.log
+*.vrec
+dist/

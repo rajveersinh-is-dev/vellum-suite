@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    name: Format, Clippy & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run unit & integration tests
+        run: cargo test --workspace --exclude vellum-ui --exclude vellum-write --exclude vellum-grid --exclude vellum-deck --exclude vellum-base --exclude vellum-note --exclude vellum-press --exclude vellum-flow --exclude vellum-plan --exclude vellum-mail --exclude vellum-form
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets

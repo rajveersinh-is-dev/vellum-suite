@@ -1,0 +1,13 @@
+[package]
+name = "vellum-doc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rich-text document model, pagination, find/replace, spellcheck, templates, and DOCX/ODT/RTF/PDF bridge."
+
+[dependencies]
+vellum-core.workspace = true
+vellum-formats.workspace = true
+vellum-pdf.workspace = true
+serde.workspace = true
+serde_json.workspace = true

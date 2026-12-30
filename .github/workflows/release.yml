@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+      - name: Build release binaries
+        run: cargo build --release --workspace --bins --target ${{ matrix.target }}
+      - name: Package artifacts
+        shell: bash
+        run: |
+          mkdir -p dist
+          for app in vellum-write vellum-grid vellum-deck vellum-base vellum-note vellum-press vellum-flow vellum-plan vellum-mail vellum-form; do
+            cp "target/${{ matrix.target }}/release/${app}${{ matrix.ext }}" dist/
+          done
+          cd dist
+          tar -czf "../vellum-suite-${{ matrix.target }}.tar.gz" .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: vellum-suite-${{ matrix.target }}.tar.gz

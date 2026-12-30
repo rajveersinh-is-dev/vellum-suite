@@ -1,0 +1,9 @@
+[package]
+name = "vellum-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust minimal PDF 1.4 generator for print-ready documents, spreadsheets, slides, brochures, diagrams, and reports."
+
+[dependencies]
+vellum-core.workspace = true
