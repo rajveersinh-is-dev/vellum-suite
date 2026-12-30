@@ -160,6 +160,21 @@ fn xml_text_unescape(t: &quick_xml::events::BytesText<'_>) -> String {
         .unwrap_or_else(|_| raw.into_owned())
 }
 
+fn decode_general_ref(gr: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = gr.resolve_char_ref() {
+        return ch.to_string();
+    }
+    let name = gr.xml10_content();
+    match name.as_ref() {
+        "amp" => "&".to_string(),
+        "lt" => "<".to_string(),
+        "gt" => ">".to_string(),
+        "quot" => "\"".to_string(),
+        "apos" => "'".to_string(),
+        s => format!("&{s};"),
+    }
+}
+
 fn local_name(full: &str) -> &str {
     full.rsplit_once(':').map(|(_, l)| l).unwrap_or(full)
 }
@@ -508,6 +523,16 @@ pub fn import_docx_package(bytes: &[u8]) -> Result<RichDocPackage> {
                     p.text.push_str(&s);
                 }
             }
+            Ok(Event::GeneralRef(gr)) if in_text => {
+                let s = decode_general_ref(&gr);
+                if in_tc {
+                    cur_cell.push_str(&s);
+                } else if let Some(r) = &mut cur_run {
+                    r.text.push_str(&s);
+                } else if let Some(p) = &mut cur_p {
+                    p.text.push_str(&s);
+                }
+            }
             Ok(Event::End(e)) => {
                 let qn = e.name();
                 let lname = local_name(qn.as_ref());
@@ -636,6 +661,7 @@ fn extract_xml_text_elements(xml: &str, target_local: &str) -> Vec<String> {
                 cur.clear();
             }
             Ok(Event::Text(t)) if in_target => cur.push_str(&xml_text_unescape(&t)),
+            Ok(Event::GeneralRef(gr)) if in_target => cur.push_str(&decode_general_ref(&gr)),
             Ok(Event::End(e)) if local_name(e.name().as_ref()) == target_local => {
                 in_target = false;
                 let s = cur.trim().to_string();
@@ -718,6 +744,7 @@ pub fn import_odt(bytes: &[u8]) -> Result<Vec<PlainParagraph>> {
                 }
             }
             Ok(Event::Text(t)) if in_block => cur.push_str(&xml_text_unescape(&t)),
+            Ok(Event::GeneralRef(gr)) if in_block => cur.push_str(&decode_general_ref(&gr)),
             Ok(Event::End(e)) => {
                 let qn = e.name();
                 let n = qn.as_ref();
@@ -977,6 +1004,9 @@ pub fn import_xlsx(bytes: &[u8]) -> Result<Vec<SheetData>> {
                         Ok(Event::Text(t)) if in_t && in_si => {
                             cur.push_str(&xml_text_unescape(&t));
                         }
+                        Ok(Event::GeneralRef(gr)) if in_t && in_si => {
+                            cur.push_str(&decode_general_ref(&gr));
+                        }
                         Ok(Event::End(e)) => {
                             let qn = e.name();
                             let n = local_name(qn.as_ref());
@@ -1064,6 +1094,14 @@ pub fn import_xlsx(bytes: &[u8]) -> Result<Vec<SheetData>> {
                     let s = xml_text_unescape(&t);
                     if in_f {
                         cur_formula = Some(format!("={s}"));
+                    } else {
+                        cur_val.push_str(&s);
+                    }
+                }
+                Ok(Event::GeneralRef(gr)) if in_v || in_t || in_f => {
+                    let s = decode_general_ref(&gr);
+                    if in_f {
+                        cur_formula.get_or_insert_with(|| "=".into()).push_str(&s);
                     } else {
                         cur_val.push_str(&s);
                     }
@@ -1207,6 +1245,7 @@ pub fn import_ods(bytes: &[u8]) -> Result<Vec<SheetData>> {
                 cur_row.push(String::new());
             }
             Ok(Event::Text(t)) if in_p => cur_cell.push_str(&xml_text_unescape(&t)),
+            Ok(Event::GeneralRef(gr)) if in_p => cur_cell.push_str(&decode_general_ref(&gr)),
             Ok(Event::End(e)) => match e.name().as_ref() {
                 "text:p" => in_p = false,
                 "table:table-cell" => cur_row.push(std::mem::take(&mut cur_cell)),
@@ -1473,6 +1512,7 @@ pub fn import_odp(bytes: &[u8]) -> Result<Vec<SlideTextData>> {
                 _ => {}
             },
             Ok(Event::Text(t)) if in_p => cur.push_str(&xml_text_unescape(&t)),
+            Ok(Event::GeneralRef(gr)) if in_p => cur.push_str(&decode_general_ref(&gr)),
             Ok(Event::End(e)) => match e.name().as_ref() {
                 "text:p" => {
                     in_p = false;
@@ -1618,6 +1658,7 @@ pub fn parse_svg_elements(svg: &str) -> Vec<SvgElement> {
                 }
             }
             Ok(Event::Text(t)) if in_text => tbuf.push_str(&xml_text_unescape(&t)),
+            Ok(Event::GeneralRef(gr)) if in_text => tbuf.push_str(&decode_general_ref(&gr)),
             Ok(Event::End(e)) if local_name(e.name().as_ref()) == "text" => {
                 in_text = false;
                 let s = tbuf.trim().to_string();
