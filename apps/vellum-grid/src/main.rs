@@ -191,13 +191,8 @@ impl GridApp {
             return;
         };
         let prev = self.wb.clone();
-        let dst = grid_ops::paste_range_tsv(
-            &mut self.wb,
-            self.wb.active_sheet,
-            self.sel_row,
-            self.sel_col,
-            &tsv,
-        );
+        let si = self.wb.active_sheet;
+        let dst = grid_ops::paste_range_tsv(&mut self.wb, si, self.sel_row, self.sel_col, &tsv);
         self.history.push(prev);
         self.sel_anchor = (dst.r1, dst.c1);
         self.sel_row = dst.r2.min(MAX_ROW_IDX);
@@ -215,7 +210,8 @@ impl GridApp {
     fn clear_selection(&mut self) {
         let range = self.selection_range();
         let prev = self.wb.clone();
-        grid_ops::clear_range(&mut self.wb, self.wb.active_sheet, range);
+        let si = self.wb.active_sheet;
+        grid_ops::clear_range(&mut self.wb, si, range);
         self.history.push(prev);
         self.dirty = true;
         self.invalidate_cache();
@@ -231,8 +227,8 @@ impl GridApp {
         let count = self.fill_count.max(1);
         let range = self.selection_range();
         let prev = self.wb.clone();
-        let combined =
-            grid_ops::auto_fill_series(&mut self.wb, self.wb.active_sheet, range, count, dir);
+        let si = self.wb.active_sheet;
+        let combined = grid_ops::auto_fill_series(&mut self.wb, si, range, count, dir);
         self.history.push(prev);
         self.sel_anchor = (combined.r1, combined.c1);
         self.sel_row = combined.r2.min(MAX_ROW_IDX);

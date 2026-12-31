@@ -2403,11 +2403,38 @@ fn find_col_idx(table: &Table, qmap: &[String], raw_lower: &str) -> Option<usize
 
 fn unquote_ident(raw: &str) -> String {
     let t = raw.trim();
+    // Handle qualified identifiers like `"table"."col"` without stripping only outer quotes.
+    if let Some(dot) = find_dot_outside_quotes(t) {
+        let lhs = unquote_single_ident(&t[..dot]);
+        let rhs = unquote_single_ident(&t[dot + 1..]);
+        return format!("{lhs}.{rhs}");
+    }
+    unquote_single_ident(t)
+}
+
+fn unquote_single_ident(raw: &str) -> String {
+    let t = raw.trim();
     if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
         t[1..t.len() - 1].replace("\"\"", "\"")
+    } else if t.starts_with('`') && t.ends_with('`') && t.len() >= 2 {
+        t[1..t.len() - 1].to_string()
     } else {
         t.to_string()
     }
+}
+
+fn find_dot_outside_quotes(s: &str) -> Option<usize> {
+    let mut in_dq = false;
+    let mut in_bt = false;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '"' if !in_bt => in_dq = !in_dq,
+            '`' if !in_dq => in_bt = !in_bt,
+            '.' if !in_dq && !in_bt => return Some(i),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_sql_value(raw: &str, col_type: &ColumnType) -> Value {
