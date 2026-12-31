@@ -16,8 +16,8 @@ use vellum_doc::{
 };
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
-    apply_vellum_theme, draw_app_header, draw_chart, draw_command_palette, draw_status_bar,
-    pick_open_file, pick_save_file, run_vellum_app, to_egui_color,
+    ImageTextureCache, apply_vellum_theme, draw_app_header, draw_chart, draw_command_palette,
+    draw_status_bar, pick_open_file, pick_save_file, run_vellum_app, to_egui_color,
 };
 
 mod write_ops;
@@ -138,6 +138,10 @@ struct WriteApp {
     palette_query: String,
     raw_edit_spans: HashSet<usize>,
     table_col_width: f32,
+    image_cache: ImageTextureCache,
+    span_start: usize,
+    span_end: usize,
+    visible_range_info: String,
 
     // Undo / Track Changes coalescing (avoids per-keystroke storms).
     editing_block_origin: Option<(usize, String)>,
@@ -188,6 +192,10 @@ impl WriteApp {
             palette_query: String::new(),
             raw_edit_spans: HashSet::new(),
             table_col_width: 120.0,
+            image_cache: ImageTextureCache::new(),
+            span_start: 0,
+            span_end: 0,
+            visible_range_info: String::new(),
             editing_block_origin: None,
             undo_pushed_for_focus: false,
             layout_undo_pushed: false,
@@ -309,8 +317,12 @@ impl WriteApp {
                     self.history.mark_saved();
                     self.dirty = false;
                     self.prefs.add_recent_file(&p);
-                    let _ = self.prefs.save();
-                    self.status = format!("Saved {}", p.display());
+                    if let Err(e) = self.prefs.save() {
+                        self.status =
+                            format!("Saved {}, but failed to save preferences: {e}", p.display());
+                    } else {
+                        self.status = format!("Saved {}", p.display());
+                    }
                 }
                 Err(e) => self.status = format!("Save failed: {e}"),
             }
@@ -938,6 +950,114 @@ impl eframe::App for WriteApp {
                         }
                     }
                     ui.separator();
+                    ui.small("Span:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.span_start)
+                            .range(0..=50_000)
+                            .speed(1.0),
+                    )
+                    .on_hover_text("Inline span start character index");
+                    ui.small("–");
+                    ui.add(
+                        egui::DragValue::new(&mut self.span_end)
+                            .range(0..=50_000)
+                            .speed(1.0),
+                    )
+                    .on_hover_text(
+                        "Inline span end character index (empty/<=start = whole paragraph)",
+                    );
+                    let mut span_action: Option<u8> = None; // 0=B, 1=I, 2=U
+                    if ui
+                        .small_button("B+")
+                        .on_hover_text("Toggle Bold on inline span range (apply_span_style_range)")
+                        .clicked()
+                    {
+                        span_action = Some(0);
+                    }
+                    if ui
+                        .small_button("I+")
+                        .on_hover_text(
+                            "Toggle Italic on inline span range (apply_span_style_range)",
+                        )
+                        .clicked()
+                    {
+                        span_action = Some(1);
+                    }
+                    if ui
+                        .small_button("U+")
+                        .on_hover_text(
+                            "Toggle Underline on inline span range (apply_span_style_range)",
+                        )
+                        .clicked()
+                    {
+                        span_action = Some(2);
+                    }
+                    if let Some(kind) = span_action {
+                        self.flush_active_edit_revision();
+                        if let Some(DocBlock::Paragraph(p)) =
+                            self.doc.blocks.get(self.selected_block)
+                        {
+                            let total = p.effective_text().chars().count();
+                            let (s, e) = if self.span_end > self.span_start {
+                                (self.span_start.min(total), self.span_end.min(total))
+                            } else {
+                                (0, total)
+                            };
+                            if e > s {
+                                let next_val = if p.spans.is_empty() {
+                                    match kind {
+                                        0 => !p.bold,
+                                        1 => !p.italic,
+                                        _ => !p.underline,
+                                    }
+                                } else {
+                                    let mut cursor = 0usize;
+                                    let mut any_in_range = false;
+                                    let mut all_on = true;
+                                    for sp in &p.spans {
+                                        let len = sp.text.chars().count();
+                                        let sp_end = cursor + len;
+                                        if sp_end > s && cursor < e {
+                                            any_in_range = true;
+                                            let on = match kind {
+                                                0 => sp.bold,
+                                                1 => sp.italic,
+                                                _ => sp.underline,
+                                            };
+                                            if !on {
+                                                all_on = false;
+                                            }
+                                        }
+                                        cursor = sp_end;
+                                    }
+                                    !(any_in_range && all_on)
+                                };
+                                let (toggle, label) = match kind {
+                                    0 => (write_ops::SpanStyleToggle::Bold(next_val), "Bold"),
+                                    1 => (write_ops::SpanStyleToggle::Italic(next_val), "Italic"),
+                                    _ => (
+                                        write_ops::SpanStyleToggle::Underline(next_val),
+                                        "Underline",
+                                    ),
+                                };
+                                self.snapshot();
+                                if let Some(DocBlock::Paragraph(pm)) =
+                                    self.doc.blocks.get_mut(self.selected_block)
+                                {
+                                    write_ops::apply_span_style_range(pm, s, e, toggle);
+                                    self.raw_edit_spans.remove(&self.selected_block);
+                                    self.status = format!(
+                                        "Set {label}={} on chars [{s}, {e}) of block #{}",
+                                        next_val,
+                                        self.selected_block + 1
+                                    );
+                                }
+                            } else {
+                                self.status = "Paragraph is empty or range is empty".into();
+                            }
+                        }
+                    }
+                    ui.separator();
                 }
 
                 if ui.checkbox(&mut track_changes, "Track Changes").changed() {
@@ -987,13 +1107,18 @@ impl eframe::App for WriteApp {
                 ui,
                 &self.status,
                 &format!(
-                    "{} words | {} chars | {} comments | {} revs | ~{}p | ~{}m read",
+                    "{} words | {} chars | {} comments | {} revs | ~{}p | ~{}m read{}",
                     self.cached_stats.words,
                     self.cached_stats.characters,
                     self.doc.comments.len(),
                     self.doc.revisions.len(),
                     self.cached_stats.estimated_pages,
-                    self.cached_stats.reading_time_minutes
+                    self.cached_stats.reading_time_minutes,
+                    if self.visible_range_info.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | {}", self.visible_range_info)
+                    }
                 ),
             );
         });
@@ -1486,7 +1611,7 @@ impl eframe::App for WriteApp {
                 egui::Color32::from_rgb(241, 245, 249)
             };
 
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical().show_viewport(ui, |ui, viewport| {
                 let mut remove_idx: Option<usize> = None;
                 let mut move_op: Option<(usize, isize)> = None;
                 let mut pick_img_idx: Option<usize> = None;
@@ -1495,10 +1620,54 @@ impl eframe::App for WriteApp {
                 let mut commit_rev: Option<(usize, String, String)> = None;
                 let mut doc_changed = false;
                 let track_changes_enabled = self.doc.track_changes;
-                let mut num_idx = 0usize;
                 let total_blocks = self.doc.blocks.len();
+                let est_heights: Vec<f32> = self
+                    .doc
+                    .blocks
+                    .iter()
+                    .map(|b| match b {
+                        DocBlock::Paragraph(p) => {
+                            let lines = (p.effective_text().chars().count() / 80).max(1) as f32;
+                            48.0 + lines * (p.font_size_pt.clamp(10.0, 28.0) * 1.4)
+                        }
+                        DocBlock::Table(t) => 70.0 + t.rows.len() as f32 * 28.0,
+                        DocBlock::Image(img) => 80.0 + img.height_pt.clamp(24.0, 400.0),
+                        DocBlock::Chart(_) => 210.0,
+                        DocBlock::PageBreak => 48.0,
+                    })
+                    .collect();
+                let vis = write_ops::visible_block_range(
+                    &est_heights,
+                    viewport.top(),
+                    viewport.height().max(200.0),
+                    2,
+                );
+                self.visible_range_info = if total_blocks == 0 {
+                    String::new()
+                } else {
+                    format!("vis {}–{}/{}", vis.start + 1, vis.end, total_blocks)
+                };
+                let top_spacer: f32 = est_heights[..vis.start].iter().sum();
+                let bot_spacer: f32 = est_heights[vis.end..].iter().sum();
+                let mut num_idx = self.doc.blocks[..vis.start]
+                    .iter()
+                    .rev()
+                    .take_while(|b| {
+                        matches!(b, DocBlock::Paragraph(p) if p.style == ParagraphStyle::NumberedItem)
+                    })
+                    .count();
+                if top_spacer > 0.0 {
+                    ui.add_space(top_spacer);
+                }
 
-                for (idx, block) in self.doc.blocks.iter_mut().enumerate() {
+                for (idx, block) in self
+                    .doc
+                    .blocks
+                    .iter_mut()
+                    .enumerate()
+                    .skip(vis.start)
+                    .take(vis.end - vis.start)
+                {
                     let is_sel = idx == self.selected_block;
                     let numbered_prefix = match block {
                         DocBlock::Paragraph(p) if p.style == ParagraphStyle::NumberedItem => {
@@ -1838,6 +2007,30 @@ impl eframe::App for WriteApp {
                                             ui.small(&img.path);
                                         }
                                     });
+                                    if !img.path.trim().is_empty() {
+                                        let img_path = std::path::Path::new(img.path.trim());
+                                        match self.image_cache.get_or_load_file(&ctx, img_path) {
+                                            Ok(tex) => {
+                                                let nat = tex.size_vec2();
+                                                let max_w = img.width_pt.clamp(24.0, 600.0);
+                                                let max_h = img.height_pt.clamp(24.0, 400.0);
+                                                let scale = (max_w / nat.x.max(1.0))
+                                                    .min(max_h / nat.y.max(1.0));
+                                                let draw_size =
+                                                    egui::vec2(nat.x * scale, nat.y * scale);
+                                                ui.add(
+                                                    egui::Image::new(tex)
+                                                        .fit_to_exact_size(draw_size),
+                                                );
+                                            }
+                                            Err(err) => {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(220, 38, 38),
+                                                    format!("Image error: {err}"),
+                                                );
+                                            }
+                                        }
+                                    }
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label("Caption:");
                                         if ui.text_edit_singleline(&mut img.caption).changed() {
@@ -1874,6 +2067,10 @@ impl eframe::App for WriteApp {
                             }
                         });
                     ui.add_space(4.0);
+                }
+
+                if bot_spacer > 0.0 {
+                    ui.add_space(bot_spacer);
                 }
 
                 if let Some((bi, orig_text)) = undo_restore {
@@ -1934,9 +2131,11 @@ impl eframe::App for WriteApp {
                     && let Some(p) =
                         pick_open_file("Images", &["png", "jpg", "jpeg", "bmp", "webp", "svg"])
                 {
+                    let p_str = p.display().to_string();
+                    self.image_cache.remove(&p_str);
                     self.snapshot();
                     if let Some(DocBlock::Image(img)) = self.doc.blocks.get_mut(bi) {
-                        img.path = p.display().to_string();
+                        img.path = p_str;
                     }
                     self.status = format!("Selected image {}", p.display());
                 }

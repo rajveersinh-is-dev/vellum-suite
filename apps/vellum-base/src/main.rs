@@ -10,7 +10,6 @@ use eframe::egui;
 use std::path::PathBuf;
 use vellum_core::interchange::{InterchangeEnvelope, TablePayload, VellumPayload};
 use vellum_core::{ColorRgba, HistoryStack, SuitePreferences};
-use vellum_pdf::PdfDocument;
 use vellum_storage::rdb::{ColumnDef, ColumnType, Database, QueryResult, Table, Value};
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
@@ -213,6 +212,22 @@ struct BaseApp {
     tab: u8,
     palette_open: bool,
     palette_query: String,
+    // Visual Query Builder state
+    show_query_builder: bool,
+    qb_table: String,
+    qb_join_enabled: bool,
+    qb_join_kind: base_ops::JoinKind,
+    qb_join_table: String,
+    qb_join_left: String,
+    qb_join_right: String,
+    qb_filter_enabled: bool,
+    qb_filter_col: String,
+    qb_filter_op: base_ops::FilterOp,
+    qb_filter_val: String,
+    qb_order_col: String,
+    qb_order_dir: base_ops::SortDir,
+    qb_limit: String,
+    qb_offset: String,
 }
 
 impl BaseApp {
@@ -222,7 +237,7 @@ impl BaseApp {
         apply_vellum_theme(&cc.egui_ctx, prefs.theme, accent);
 
         let mut db = Database::new("StarterDB");
-        let _ = db.execute_script(
+        let (status, status_is_error) = match db.execute_script(
             "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT);\n\
              CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id), item TEXT, total REAL);\n\
              INSERT INTO customers VALUES (1, 'Asha Rao', 'Bengaluru');\n\
@@ -230,15 +245,21 @@ impl BaseApp {
              INSERT INTO orders VALUES (101, 1, 'Annual License', 0.0);\n\
              INSERT INTO orders VALUES (102, 2, 'Support Pack', 249.5);\n\
              INSERT INTO orders VALUES (103, 1, 'Training', 150.0);\n",
-        );
+        ) {
+            Ok(_) => (
+                "Ready (offline SQL engine with JOIN/GROUP BY/Transactions)".into(),
+                false,
+            ),
+            Err(e) => (format!("Starter database seed failed: {e}"), true),
+        };
 
         Self {
             db,
             history: HistoryStack::new(40),
             path: None,
             dirty: false,
-            status: "Ready (offline SQL engine with JOIN/GROUP BY/Transactions)".into(),
-            status_is_error: false,
+            status,
+            status_is_error,
             prefs,
             active_table: Some("customers".into()),
             sql_input: "SELECT customers.name, orders.item, orders.total FROM customers INNER JOIN orders ON customers.id = orders.customer_id ORDER BY orders.total DESC".into(),
@@ -257,7 +278,54 @@ impl BaseApp {
             tab: 0,
             palette_open: false,
             palette_query: String::new(),
+            show_query_builder: true,
+            qb_table: "customers".into(),
+            qb_join_enabled: false,
+            qb_join_kind: base_ops::JoinKind::Inner,
+            qb_join_table: "orders".into(),
+            qb_join_left: "customers.id".into(),
+            qb_join_right: "orders.customer_id".into(),
+            qb_filter_enabled: false,
+            qb_filter_col: String::new(),
+            qb_filter_op: base_ops::FilterOp::Eq,
+            qb_filter_val: String::new(),
+            qb_order_col: String::new(),
+            qb_order_dir: base_ops::SortDir::Asc,
+            qb_limit: String::new(),
+            qb_offset: String::new(),
         }
+    }
+
+    fn build_query_builder_state(&self) -> base_ops::QueryBuilderState {
+        let mut qb = base_ops::QueryBuilderState::new(self.qb_table.trim());
+        if self.qb_join_enabled
+            && !self.qb_join_table.trim().is_empty()
+            && !self.qb_join_left.trim().is_empty()
+            && !self.qb_join_right.trim().is_empty()
+        {
+            qb.join = Some(base_ops::JoinSpec {
+                join_kind: self.qb_join_kind,
+                table: self.qb_join_table.trim().to_string(),
+                left_col: self.qb_join_left.trim().to_string(),
+                right_col: self.qb_join_right.trim().to_string(),
+            });
+        }
+        if self.qb_filter_enabled && !self.qb_filter_col.trim().is_empty() {
+            qb.filters.push(base_ops::QueryFilter {
+                column: self.qb_filter_col.trim().to_string(),
+                op: self.qb_filter_op,
+                value: self.qb_filter_val.clone(),
+            });
+        }
+        if !self.qb_order_col.trim().is_empty() {
+            qb.order_by.push(base_ops::OrderBySpec {
+                column: self.qb_order_col.trim().to_string(),
+                dir: self.qb_order_dir,
+            });
+        }
+        qb.limit = self.qb_limit.trim().parse::<usize>().ok();
+        qb.offset = self.qb_offset.trim().parse::<usize>().ok();
+        qb
     }
 
     fn set_ok(&mut self, msg: impl Into<String>) {
@@ -431,30 +499,61 @@ impl BaseApp {
         let Some(p) = pick_save_file("PDF", &["pdf"], &format!("{tname}_report.pdf")) else {
             return;
         };
-        let Some(table) = self.db.get_table(&tname) else {
-            self.set_err(format!("Table '{tname}' not found"));
-            return;
+        let report = base_ops::SavedReportDef {
+            name: format!("{tname}_report"),
+            table_name: tname.clone(),
+            title: format!("Database Report: {tname}"),
+            subtitle: Some(self.db.name.clone()),
+            columns: Vec::new(),
+            group_by: None,
+            aggregate_col: None,
+            landscape: true,
         };
-        let mut doc = PdfDocument::new(&format!("Report: {tname}"));
-        let headers: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-        let rows: Vec<Vec<String>> = table
-            .rows
-            .iter()
-            .map(|r| r.iter().map(|v| v.as_display()).collect())
-            .collect();
-        let cols = headers.len().max(1);
-        doc.add_paginated_table(
-            &format!("Database Report: {tname}"),
-            &vec![696.0 / cols as f32; cols],
-            &headers,
-            &rows,
-            792.0,
-            612.0,
-            9.0,
-        );
-        match doc.save(&p) {
+        match base_ops::render_report_pdf(&self.db, &report)
+            .and_then(|bytes| std::fs::write(&p, bytes).map_err(Into::into))
+        {
             Ok(()) => self.set_ok(format!("Exported PDF report to {}", p.display())),
             Err(e) => self.set_err(format!("PDF export failed: {e}")),
+        }
+    }
+
+    fn export_json(&mut self) {
+        let Some(tname) = self.active_table.clone() else {
+            self.set_err("Select a table to export");
+            return;
+        };
+        let Some(p) = pick_save_file("JSON Table", &["json"], &format!("{tname}.json")) else {
+            return;
+        };
+        match base_ops::export_table_json(&self.db, &tname)
+            .and_then(|json| std::fs::write(&p, json).map_err(Into::into))
+        {
+            Ok(()) => self.set_ok(format!("Exported table JSON to {}", p.display())),
+            Err(e) => self.set_err(format!("JSON export failed: {e}")),
+        }
+    }
+
+    fn import_json(&mut self) {
+        let Some(p) = pick_open_file("JSON Table", &["json"]) else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&p) {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_err(format!("Read JSON failed: {e}"));
+                return;
+            }
+        };
+        let prev = self.db.clone();
+        match base_ops::import_table_json(&mut self.db, &text) {
+            Ok(count) => {
+                self.history.push(prev);
+                self.dirty = true;
+                self.editing_row = None;
+                self.sync_active_table();
+                self.set_ok(format!("Imported {count} row(s) from {}", p.display()));
+            }
+            Err(e) => self.set_err(format!("JSON import error: {e}")),
         }
     }
 
@@ -915,6 +1014,9 @@ impl eframe::App for BaseApp {
             ("Import SQLite .sql Script", ""),
             ("Export SQLite .sql Dump", ""),
             ("Import CSV into Active Table", ""),
+            ("Import Table JSON", ""),
+            ("Export Table JSON", ""),
+            ("Export Paginated Report PDF", ""),
             ("Copy Query Result to Vellum Clipboard", ""),
             ("Begin Transaction", ""),
             ("Commit Transaction", ""),
@@ -936,10 +1038,13 @@ impl eframe::App for BaseApp {
                 5 => self.import_sql(),
                 6 => self.export_sql(),
                 7 => self.import_csv(),
-                8 => self.copy_query_result_to_clipboard(),
-                9 => self.begin_tx(),
-                10 => self.commit_tx(),
-                11 => self.rollback_tx(),
+                8 => self.import_json(),
+                9 => self.export_json(),
+                10 => self.export_pdf(),
+                11 => self.copy_query_result_to_clipboard(),
+                12 => self.begin_tx(),
+                13 => self.commit_tx(),
+                14 => self.rollback_tx(),
                 _ => {}
             }
         }
@@ -982,6 +1087,14 @@ impl eframe::App for BaseApp {
                     }
                     if ui.button("Export Table CSV...").clicked() {
                         self.export_csv();
+                        ui.close();
+                    }
+                    if ui.button("Import Table JSON...").clicked() {
+                        self.import_json();
+                        ui.close();
+                    }
+                    if ui.button("Export Table JSON...").clicked() {
+                        self.export_json();
                         ui.close();
                     }
                     if ui.button("Export Paginated Report PDF...").clicked() {
@@ -1382,7 +1495,157 @@ impl eframe::App for BaseApp {
                 }
             }
             1 => {
-                ui.heading("SQL Query Editor");
+                ui.horizontal(|ui| {
+                    ui.heading("SQL Query Editor");
+                    ui.toggle_value(&mut self.show_query_builder, "Visual Query Builder");
+                });
+                if self.show_query_builder {
+                    let table_names = self.db.unique_table_names();
+                    if self.qb_table.is_empty()
+                        && let Some(first) = table_names.first()
+                    {
+                        self.qb_table = first.clone();
+                    }
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Table:");
+                            egui::ComboBox::from_id_salt("qb_table")
+                                .selected_text(&self.qb_table)
+                                .width(130.0)
+                                .show_ui(ui, |ui| {
+                                    for name in &table_names {
+                                        ui.selectable_value(&mut self.qb_table, name.clone(), name);
+                                    }
+                                });
+                            ui.checkbox(&mut self.qb_join_enabled, "JOIN");
+                            if self.qb_join_enabled {
+                                egui::ComboBox::from_id_salt("qb_join_kind")
+                                    .selected_text(self.qb_join_kind.sql_str())
+                                    .width(105.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.qb_join_kind,
+                                            base_ops::JoinKind::Inner,
+                                            "INNER JOIN",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.qb_join_kind,
+                                            base_ops::JoinKind::Left,
+                                            "LEFT JOIN",
+                                        );
+                                    });
+                                egui::ComboBox::from_id_salt("qb_join_table")
+                                    .selected_text(&self.qb_join_table)
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        for name in &table_names {
+                                            ui.selectable_value(
+                                                &mut self.qb_join_table,
+                                                name.clone(),
+                                                name,
+                                            );
+                                        }
+                                    });
+                                ui.label("ON");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.qb_join_left)
+                                        .hint_text("left.col")
+                                        .desired_width(110.0),
+                                );
+                                ui.label("=");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.qb_join_right)
+                                        .hint_text("right.col")
+                                        .desired_width(110.0),
+                                );
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.qb_filter_enabled, "WHERE");
+                            if self.qb_filter_enabled {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.qb_filter_col)
+                                        .hint_text("column")
+                                        .desired_width(110.0),
+                                );
+                                egui::ComboBox::from_id_salt("qb_filter_op")
+                                    .selected_text(self.qb_filter_op.sql_str())
+                                    .width(96.0)
+                                    .show_ui(ui, |ui| {
+                                        for op in [
+                                            base_ops::FilterOp::Eq,
+                                            base_ops::FilterOp::Neq,
+                                            base_ops::FilterOp::Gt,
+                                            base_ops::FilterOp::Lt,
+                                            base_ops::FilterOp::Gte,
+                                            base_ops::FilterOp::Lte,
+                                            base_ops::FilterOp::Like,
+                                            base_ops::FilterOp::IsNull,
+                                            base_ops::FilterOp::IsNotNull,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut self.qb_filter_op,
+                                                op,
+                                                op.sql_str(),
+                                            );
+                                        }
+                                    });
+                                if self.qb_filter_op.needs_value() {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.qb_filter_val)
+                                            .hint_text("value")
+                                            .desired_width(110.0),
+                                    );
+                                }
+                            }
+                            ui.label("ORDER BY");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.qb_order_col)
+                                    .hint_text("column (opt)")
+                                    .desired_width(110.0),
+                            );
+                            egui::ComboBox::from_id_salt("qb_order_dir")
+                                .selected_text(self.qb_order_dir.sql_str())
+                                .width(64.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.qb_order_dir,
+                                        base_ops::SortDir::Asc,
+                                        "ASC",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.qb_order_dir,
+                                        base_ops::SortDir::Desc,
+                                        "DESC",
+                                    );
+                                });
+                            ui.label("LIMIT");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.qb_limit)
+                                    .hint_text("opt")
+                                    .desired_width(50.0),
+                            );
+                            ui.label("OFFSET");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.qb_offset)
+                                    .hint_text("opt")
+                                    .desired_width(50.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Generate SQL").clicked() {
+                                let sql = self.build_query_builder_state().build_sql();
+                                self.sql_input = sql;
+                                self.set_ok("Generated SQL from Visual Query Builder");
+                            }
+                            if ui.small_button("Run Query").clicked() {
+                                let sql = self.build_query_builder_state().build_sql();
+                                self.sql_input = sql;
+                                self.run_sql(false);
+                            }
+                        });
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("JOIN Template").clicked() {
                         self.sql_input = "SELECT customers.name, orders.item, orders.total FROM customers INNER JOIN orders ON customers.id = orders.customer_id ORDER BY orders.total DESC".into();

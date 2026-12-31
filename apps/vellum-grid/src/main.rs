@@ -48,8 +48,14 @@ struct GridApp {
     prefs: SuitePreferences,
     sel_row: usize,
     sel_col: usize,
+    sel_anchor: (usize, usize),
     row_offset: usize,
     col_offset: usize,
+    fill_count: usize,
+    show_filter_bar: bool,
+    filter_state: grid_ops::FilterState,
+    filter_col: usize,
+    filter_text: String,
     formula_bar: String,
     editing_cell: Option<(usize, usize)>,
     inline_buf: String,
@@ -117,8 +123,14 @@ impl GridApp {
             prefs,
             sel_row: 5,
             sel_col: 3,
+            sel_anchor: (5, 3),
             row_offset: 0,
             col_offset: 0,
+            fill_count: 3,
+            show_filter_bar: false,
+            filter_state: grid_ops::FilterState::new(0),
+            filter_col: 0,
+            filter_text: String::new(),
             formula_bar: "=SUM(D2:D5)".into(),
             editing_cell: None,
             inline_buf: String::new(),
@@ -155,6 +167,88 @@ impl GridApp {
 
     fn invalidate_cache(&mut self) {
         self.cache_version = self.cache_version.wrapping_add(1);
+    }
+
+    fn selection_range(&self) -> grid_ops::SelectionRange {
+        grid_ops::SelectionRange::from_anchor_cursor(self.sel_anchor, (self.sel_row, self.sel_col))
+    }
+
+    fn copy_selection_tsv(&mut self, ctx: &egui::Context) {
+        let range = self.selection_range();
+        let tsv = grid_ops::copy_range_tsv(&self.wb.sheets[self.wb.active_sheet], range);
+        ctx.copy_text(tsv.clone());
+        self.clipboard_cell = Some(tsv);
+        self.status = format!(
+            "Copied {} ({} cell(s)) as TSV",
+            range.to_a1_range(),
+            range.cell_count()
+        );
+    }
+
+    fn paste_selection_tsv(&mut self) {
+        let Some(tsv) = self.clipboard_cell.clone() else {
+            self.status = "Clipboard is empty — copy a range first".into();
+            return;
+        };
+        let prev = self.wb.clone();
+        let dst = grid_ops::paste_range_tsv(
+            &mut self.wb,
+            self.wb.active_sheet,
+            self.sel_row,
+            self.sel_col,
+            &tsv,
+        );
+        self.history.push(prev);
+        self.sel_anchor = (dst.r1, dst.c1);
+        self.sel_row = dst.r2.min(MAX_ROW_IDX);
+        self.sel_col = dst.c2.min(MAX_COL_IDX);
+        self.dirty = true;
+        self.invalidate_cache();
+        self.sync_formula_bar();
+        self.status = format!(
+            "Pasted {} ({} cell(s))",
+            dst.to_a1_range(),
+            dst.cell_count()
+        );
+    }
+
+    fn clear_selection(&mut self) {
+        let range = self.selection_range();
+        let prev = self.wb.clone();
+        grid_ops::clear_range(&mut self.wb, self.wb.active_sheet, range);
+        self.history.push(prev);
+        self.dirty = true;
+        self.invalidate_cache();
+        self.sync_formula_bar();
+        self.status = format!(
+            "Cleared {} ({} cell(s))",
+            range.to_a1_range(),
+            range.cell_count()
+        );
+    }
+
+    fn auto_fill(&mut self, dir: grid_ops::FillDirection) {
+        let count = self.fill_count.max(1);
+        let range = self.selection_range();
+        let prev = self.wb.clone();
+        let combined =
+            grid_ops::auto_fill_series(&mut self.wb, self.wb.active_sheet, range, count, dir);
+        self.history.push(prev);
+        self.sel_anchor = (combined.r1, combined.c1);
+        self.sel_row = combined.r2.min(MAX_ROW_IDX);
+        self.sel_col = combined.c2.min(MAX_COL_IDX);
+        self.ensure_selection_visible();
+        self.dirty = true;
+        self.invalidate_cache();
+        self.sync_formula_bar();
+        let dir_label = match dir {
+            grid_ops::FillDirection::Down => "down",
+            grid_ops::FillDirection::Right => "right",
+        };
+        self.status = format!(
+            "Auto-filled {dir_label} by {count} -> {}",
+            combined.to_a1_range()
+        );
     }
 
     fn clamp_state(&mut self) {
@@ -239,6 +333,7 @@ impl GridApp {
     fn begin_inline_edit(&mut self, r: usize, c: usize) {
         self.sel_row = r;
         self.sel_col = c;
+        self.sel_anchor = (r, c);
         self.ensure_selection_visible();
         self.inline_buf = self.wb.sheets[self.wb.active_sheet]
             .cells
@@ -317,9 +412,12 @@ impl GridApp {
         self.dirty = false;
         self.sel_row = 0;
         self.sel_col = 0;
+        self.sel_anchor = (0, 0);
         self.row_offset = 0;
         self.col_offset = 0;
         self.editing_cell = None;
+        self.filter_state.clear_all();
+        self.filter_text.clear();
         self.clamp_state();
         self.sync_sheet_rename_buf();
         self.invalidate_cache();
@@ -337,14 +435,20 @@ impl GridApp {
         if self.cached_view_key == Some(key) {
             return;
         }
+        let vp = grid_ops::compute_viewport_bounds(
+            self.row_offset,
+            self.col_offset,
+            VISIBLE_ROWS,
+            VISIBLE_COLS,
+            MAX_ROW_IDX,
+            MAX_COL_IDX,
+        );
         let sheet = &self.wb.sheets[self.wb.active_sheet];
-        let mut rows = Vec::with_capacity(VISIBLE_ROWS);
-        for i in 0..VISIBLE_ROWS {
-            let r = self.row_offset + i;
+        let mut rows = Vec::with_capacity(vp.row_end.saturating_sub(vp.row_start));
+        for r in vp.row_start..vp.row_end {
             let is_frozen = sheet.freeze_rows > 0 && r < sheet.freeze_rows;
-            let mut cols = Vec::with_capacity(VISIBLE_COLS);
-            for j in 0..VISIBLE_COLS {
-                let c = self.col_offset + j;
+            let mut cols = Vec::with_capacity(vp.col_end.saturating_sub(vp.col_start));
+            for c in vp.col_start..vp.col_end {
                 let cell_opt = sheet.cells.get(&(r, c));
                 let (display, is_error, bold, italic, align, mut bg_color) =
                     if grid_ops::is_covered_by_merge(sheet, r, c) {
@@ -527,9 +631,12 @@ impl GridApp {
                     self.path = if is_native { Some(p.clone()) } else { None };
                     self.sel_row = 0;
                     self.sel_col = 0;
+                    self.sel_anchor = (0, 0);
                     self.row_offset = 0;
                     self.col_offset = 0;
                     self.editing_cell = None;
+                    self.filter_state.clear_all();
+                    self.filter_text.clear();
                     self.dirty = !is_native;
                     self.history.mark_saved();
                     self.clamp_state();
@@ -666,38 +773,31 @@ impl GridApp {
         } else if redo {
             self.do_redo();
         } else if copy {
-            let raw = self.wb.sheets[self.wb.active_sheet]
-                .cells
-                .get(&(self.sel_row, self.sel_col))
-                .map(|c| c.raw.clone())
-                .unwrap_or_default();
-            ctx.copy_text(raw.clone());
-            self.clipboard_cell = Some(raw);
-            self.status = format!("Copied {}{}", col_to_a1(self.sel_col), self.sel_row + 1);
+            self.copy_selection_tsv(ctx);
         } else if paste {
-            if let Some(val) = self.clipboard_cell.clone() {
-                self.apply_cell_input(self.sel_row, self.sel_col, &val);
-                self.sync_formula_bar();
-            }
+            self.paste_selection_tsv();
         } else if f2 {
             self.begin_inline_edit(self.sel_row, self.sel_col);
         } else if del {
-            self.apply_cell_input(self.sel_row, self.sel_col, "");
-            self.sync_formula_bar();
+            self.clear_selection();
         } else if up || shift_enter {
             self.sel_row = self.sel_row.saturating_sub(1);
+            self.sel_anchor = (self.sel_row, self.sel_col);
             self.ensure_selection_visible();
             self.sync_formula_bar();
         } else if down || enter {
             self.sel_row = (self.sel_row + 1).min(MAX_ROW_IDX);
+            self.sel_anchor = (self.sel_row, self.sel_col);
             self.ensure_selection_visible();
             self.sync_formula_bar();
         } else if left || shift_tab {
             self.sel_col = self.sel_col.saturating_sub(1);
+            self.sel_anchor = (self.sel_row, self.sel_col);
             self.ensure_selection_visible();
             self.sync_formula_bar();
         } else if right || tab {
             self.sel_col = (self.sel_col + 1).min(MAX_COL_IDX);
+            self.sel_anchor = (self.sel_row, self.sel_col);
             self.ensure_selection_visible();
             self.sync_formula_bar();
         }
@@ -719,6 +819,13 @@ impl eframe::App for GridApp {
             ("Export PDF", "Ctrl+Shift+P"),
             ("Copy Chart to Vellum Clipboard", ""),
             ("Copy Table to Vellum Clipboard", ""),
+            ("Copy Range (TSV)", "Ctrl+C"),
+            ("Paste Range (TSV)", "Ctrl+V"),
+            ("Clear Range", "Del"),
+            ("Auto-Fill Series Down", ""),
+            ("Auto-Fill Series Right", ""),
+            ("Toggle Auto-Filter Bar", ""),
+            ("Clear All Filters", ""),
         ];
         if let Some(i) =
             draw_command_palette(&ctx, &mut self.palette_open, &mut self.palette_query, &cmds)
@@ -733,6 +840,17 @@ impl eframe::App for GridApp {
                 6 => self.export_format("pdf"),
                 7 => self.publish_chart_interop(),
                 8 => self.publish_table_interop(),
+                9 => self.copy_selection_tsv(&ctx),
+                10 => self.paste_selection_tsv(),
+                11 => self.clear_selection(),
+                12 => self.auto_fill(grid_ops::FillDirection::Down),
+                13 => self.auto_fill(grid_ops::FillDirection::Right),
+                14 => self.show_filter_bar = !self.show_filter_bar,
+                15 => {
+                    self.filter_state.clear_all();
+                    self.filter_text.clear();
+                    self.status = "Cleared all filters".into();
+                }
                 _ => {}
             }
         }
@@ -785,6 +903,33 @@ impl eframe::App for GridApp {
                     }
                     if ui.button("Export PDF...").clicked() {
                         self.export_format("pdf");
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Edit", |ui| {
+                    if ui.button("Copy Range (TSV)  Ctrl+C").clicked() {
+                        self.copy_selection_tsv(&ctx);
+                        ui.close();
+                    }
+                    if ui.button("Paste Range (TSV)  Ctrl+V").clicked() {
+                        self.paste_selection_tsv();
+                        ui.close();
+                    }
+                    if ui.button("Clear Range  Del").clicked() {
+                        self.clear_selection();
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Fill count:");
+                        ui.add(egui::DragValue::new(&mut self.fill_count).range(1..=100));
+                    });
+                    if ui.button("Fill Series Down").clicked() {
+                        self.auto_fill(grid_ops::FillDirection::Down);
+                        ui.close();
+                    }
+                    if ui.button("Fill Series Right").clicked() {
+                        self.auto_fill(grid_ops::FillDirection::Right);
                         ui.close();
                     }
                 });
@@ -934,12 +1079,19 @@ impl eframe::App for GridApp {
                 if ui.button("Copy Table").clicked() {
                     self.publish_table_interop();
                 }
+                if ui.small_button("Fill Down").clicked() {
+                    self.auto_fill(grid_ops::FillDirection::Down);
+                }
+                if ui.small_button("Fill Right").clicked() {
+                    self.auto_fill(grid_ops::FillDirection::Right);
+                }
+                ui.toggle_value(&mut self.show_filter_bar, "Filter");
                 ui.toggle_value(&mut self.show_chart, "Chart");
                 ui.toggle_value(&mut self.show_pivot, "Pivot");
             });
 
             ui.horizontal(|ui| {
-                ui.strong(format!("{}{}", col_to_a1(self.sel_col), self.sel_row + 1));
+                ui.strong(self.selection_range().to_a1_range());
                 ui.label("fx");
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.formula_bar)
@@ -956,6 +1108,59 @@ impl eframe::App for GridApp {
                     self.commit_formula_bar(false, false);
                 }
             });
+
+            if self.show_filter_bar {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Filter:");
+                    ui.label("Header row");
+                    ui.add(
+                        egui::DragValue::new(&mut self.filter_state.header_row)
+                            .range(0..=MAX_ROW_IDX),
+                    );
+                    ui.label(format!("Col {}", col_to_a1(self.filter_col)));
+                    ui.add(egui::DragValue::new(&mut self.filter_col).range(0..=MAX_COL_IDX));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter_text)
+                            .hint_text("contains...")
+                            .desired_width(140.0),
+                    );
+                    if ui.small_button("Apply Filter").clicked() {
+                        self.filter_state
+                            .set_contains_filter(self.filter_col, self.filter_text.clone());
+                        self.status = if self.filter_text.is_empty() {
+                            format!("Cleared filter on column {}", col_to_a1(self.filter_col))
+                        } else {
+                            format!(
+                                "Filtered column {} contains '{}'",
+                                col_to_a1(self.filter_col),
+                                self.filter_text
+                            )
+                        };
+                    }
+                    if ui.small_button("Clear Col").clicked() {
+                        self.filter_state.clear_column(self.filter_col);
+                        self.status =
+                            format!("Cleared filter on column {}", col_to_a1(self.filter_col));
+                    }
+                    if ui.small_button("Clear All").clicked() {
+                        self.filter_state.clear_all();
+                        self.filter_text.clear();
+                        self.status = "Cleared all filters".into();
+                    }
+                    if self.filter_state.is_active() {
+                        let sheet = &self.wb.sheets[self.wb.active_sheet];
+                        let (mr, _) = sheet.get_effective_row_col_bounds();
+                        let matched = self
+                            .filter_state
+                            .matching_rows(sheet, mr.saturating_sub(1))
+                            .len();
+                        ui.small(format!(
+                            "({} predicate(s), {matched} matching row(s))",
+                            self.filter_state.predicates.len()
+                        ));
+                    }
+                });
+            }
         });
 
         egui::Panel::bottom("grid_bottom").show(ui, |ui| {
@@ -1054,6 +1259,14 @@ impl eframe::App for GridApp {
                     );
                 });
             });
+            let vp = grid_ops::compute_viewport_bounds(
+                self.row_offset,
+                self.col_offset,
+                VISIBLE_ROWS,
+                VISIBLE_COLS,
+                MAX_ROW_IDX,
+                MAX_COL_IDX,
+            );
             let sheet = &self.wb.sheets[self.wb.active_sheet];
             let (mr, mc) = sheet.get_effective_row_col_bounds();
             let merge_note = sheet
@@ -1068,16 +1281,26 @@ impl eframe::App for GridApp {
                     )
                 })
                 .unwrap_or_default();
+            let filter_note = if self.filter_state.is_active() {
+                format!(
+                    " | filter: {} row(s)",
+                    self.filter_state
+                        .matching_rows(sheet, mr.saturating_sub(1))
+                        .len()
+                )
+            } else {
+                String::new()
+            };
             draw_status_bar(
                 ui,
                 &self.status,
                 &format!(
-                    "{mr} rows × {mc} cols | {} cells | view {}{}-{}{} | last recalc: {}{merge_note}",
+                    "{mr} rows × {mc} cols | {} cells | view {}{}-{}{} | last recalc: {}{merge_note}{filter_note}",
                     sheet.cells.len(),
-                    col_to_a1(self.col_offset),
-                    self.row_offset + 1,
-                    col_to_a1(self.col_offset + VISIBLE_COLS - 1),
-                    self.row_offset + VISIBLE_ROWS,
+                    col_to_a1(vp.col_start),
+                    vp.row_start + 1,
+                    col_to_a1(vp.col_end.saturating_sub(1)),
+                    vp.row_end,
                     self.wb.last_recalc_count
                 ),
             );
@@ -1240,11 +1463,13 @@ impl eframe::App for GridApp {
         }
 
         // Virtualized grid window using cached visible cell descriptors.
-        let mut clicked_cell: Option<(usize, usize)> = None;
+        let mut clicked_cell: Option<(usize, usize, bool)> = None;
         let mut dbl_clicked_cell: Option<(usize, usize)> = None;
         let mut commit_inline_delta: Option<(isize, isize)> = None;
         let mut cancel_inline = false;
         let accent_c32 = to_egui_color(accent);
+        let sel_range = self.selection_range();
+        let shift_held = ctx.input(|i| i.modifiers.shift);
 
         egui::CentralPanel::default().show(ui, |ui| {
             let dark = self.prefs.theme == ThemeMode::Dark;
@@ -1282,6 +1507,14 @@ impl eframe::App for GridApp {
 
                         for (i, row_cells) in self.cached_cells.iter().enumerate() {
                             let r = self.row_offset + i;
+                            if self.filter_state.is_active()
+                                && r > self.filter_state.header_row
+                                && !self
+                                    .filter_state
+                                    .matches_row(&self.wb.sheets[self.wb.active_sheet], r)
+                            {
+                                continue;
+                            }
                             if r == self.sel_row {
                                 ui.strong(
                                     egui::RichText::new(format!("{:>4}", r + 1)).color(accent_c32),
@@ -1326,7 +1559,8 @@ impl eframe::App for GridApp {
                                     continue;
                                 }
 
-                                let selected = r == self.sel_row && c == self.sel_col;
+                                let is_active = r == self.sel_row && c == self.sel_col;
+                                let in_range = sel_range.contains(r, c);
                                 let text_val =
                                     if cell.align == CellAlign::Right && !cell.display.is_empty() {
                                         format!("{} ", cell.display)
@@ -1344,14 +1578,18 @@ impl eframe::App for GridApp {
                                     rt = rt.color(error_fg);
                                 }
 
-                                let mut btn = egui::Button::new(rt).selected(selected).truncate();
+                                let mut btn = egui::Button::new(rt)
+                                    .selected(is_active || in_range)
+                                    .truncate();
                                 if let Some(bg) = cell.bg_color {
                                     btn = btn.fill(to_egui_color(bg));
-                                } else if cell.is_frozen && !selected {
+                                } else if cell.is_frozen && !is_active && !in_range {
                                     btn = btn.fill(header_bg);
                                 }
-                                if selected {
+                                if is_active {
                                     btn = btn.stroke(egui::Stroke::new(1.5, accent_c32));
+                                } else if in_range {
+                                    btn = btn.stroke(egui::Stroke::new(1.0, accent_c32));
                                 } else if cell.is_error {
                                     btn = btn.stroke(error_stroke);
                                 } else if cell.merged_label.is_some() {
@@ -1367,7 +1605,7 @@ impl eframe::App for GridApp {
                                 if resp.double_clicked() {
                                     dbl_clicked_cell = Some((r, c));
                                 } else if resp.clicked() {
-                                    clicked_cell = Some((r, c));
+                                    clicked_cell = Some((r, c, shift_held));
                                 }
                             }
                             ui.end_row();
@@ -1383,7 +1621,10 @@ impl eframe::App for GridApp {
         }
         if let Some((r, c)) = dbl_clicked_cell {
             self.begin_inline_edit(r, c);
-        } else if let Some((r, c)) = clicked_cell {
+        } else if let Some((r, c, extend)) = clicked_cell {
+            if !extend {
+                self.sel_anchor = (r, c);
+            }
             self.sel_row = r;
             self.sel_col = c;
             self.sync_formula_bar();

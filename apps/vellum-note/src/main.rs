@@ -11,8 +11,8 @@ use vellum_core::search::{InvertedIndex, extract_snippet};
 use vellum_core::{ColorRgba, HistoryStack, SuitePreferences};
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
-    apply_vellum_theme, draw_app_header, draw_command_palette, draw_toast_or_status,
-    pick_open_file, pick_save_file, run_vellum_app,
+    ImageTextureCache, apply_vellum_theme, draw_app_header, draw_command_palette,
+    draw_toast_or_status, pick_open_file, pick_save_file, run_vellum_app,
 };
 
 mod note_ops;
@@ -20,6 +20,215 @@ mod note_ops;
 const ATTACHMENT_EXTENSIONS: &[&str] = &[
     "pdf", "txt", "md", "png", "jpg", "jpeg", "csv", "vwrt", "vgrd", "vdck", "vdb",
 ];
+
+const INK_COLORS: &[(&str, &str)] = &[
+    ("Ink", "#111827"),
+    ("Blue", "#2563eb"),
+    ("Red", "#dc2626"),
+    ("Green", "#16a34a"),
+    ("Purple", "#7c3aed"),
+    ("Amber", "#d97706"),
+];
+
+fn parse_hex_to_color32(hex: &str) -> egui::Color32 {
+    let t = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if t.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&t[0..2], 16),
+            u8::from_str_radix(&t[2..4], 16),
+            u8::from_str_radix(&t[4..6], 16),
+        )
+    {
+        return egui::Color32::from_rgb(r, g, b);
+    }
+    if t.len() == 3
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&t[0..1], 16),
+            u8::from_str_radix(&t[1..2], 16),
+            u8::from_str_radix(&t[2..3], 16),
+        )
+    {
+        return egui::Color32::from_rgb(r * 17, g * 17, b * 17);
+    }
+    egui::Color32::from_rgb(17, 24, 39)
+}
+
+fn render_inline_spans_ui(
+    ui: &mut egui::Ui,
+    spans: &[note_ops::InlineSpan],
+    base_size: f32,
+    clicked_wikilink: &mut Option<String>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for sp in spans {
+            match sp {
+                note_ops::InlineSpan::Text(t) => {
+                    ui.label(egui::RichText::new(t).size(base_size));
+                }
+                note_ops::InlineSpan::Bold(t) => {
+                    ui.label(egui::RichText::new(t).size(base_size).strong());
+                }
+                note_ops::InlineSpan::Italic(t) => {
+                    ui.label(egui::RichText::new(t).size(base_size).italics());
+                }
+                note_ops::InlineSpan::Code(t) => {
+                    let bg = if ui.visuals().dark_mode {
+                        egui::Color32::from_rgb(30, 41, 59)
+                    } else {
+                        egui::Color32::from_rgb(241, 245, 249)
+                    };
+                    ui.label(
+                        egui::RichText::new(t)
+                            .size((base_size - 1.0).max(10.0))
+                            .monospace()
+                            .background_color(bg),
+                    );
+                }
+                note_ops::InlineSpan::WikiLink(target) => {
+                    if ui
+                        .link(egui::RichText::new(format!("[[{target}]]")).size(base_size))
+                        .on_hover_text(format!("Open or create '{target}'"))
+                        .clicked()
+                    {
+                        *clicked_wikilink = Some(target.clone());
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn render_md_preview(ui: &mut egui::Ui, body: &str, clicked_wikilink: &mut Option<String>) {
+    let blocks = note_ops::parse_note_blocks(body);
+    if blocks.is_empty() {
+        ui.weak("(empty note)");
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    for (bi, block) in blocks.iter().enumerate() {
+        match block {
+            note_ops::NoteBlock::Heading { level, spans } => {
+                let sz = match level {
+                    1 => 22.0,
+                    2 => 18.0,
+                    3 => 16.0,
+                    _ => 14.0,
+                };
+                render_inline_spans_ui(ui, spans, sz, clicked_wikilink);
+                if *level <= 2 {
+                    ui.separator();
+                }
+            }
+            note_ops::NoteBlock::Paragraph { spans } => {
+                render_inline_spans_ui(ui, spans, 13.5, clicked_wikilink);
+            }
+            note_ops::NoteBlock::BulletItem { spans } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("•");
+                    render_inline_spans_ui(ui, spans, 13.5, clicked_wikilink);
+                });
+            }
+            note_ops::NoteBlock::NumberedItem { number, spans } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{number}."));
+                    render_inline_spans_ui(ui, spans, 13.5, clicked_wikilink);
+                });
+            }
+            note_ops::NoteBlock::ChecklistItem { done, spans } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace(if *done { "[x]" } else { "[ ]" });
+                    render_inline_spans_ui(ui, spans, 13.5, clicked_wikilink);
+                });
+            }
+            note_ops::NoteBlock::CodeFence { language, code } => {
+                let bg = if dark {
+                    egui::Color32::from_rgb(24, 30, 42)
+                } else {
+                    egui::Color32::from_rgb(248, 250, 252)
+                };
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(egui::Stroke::new(1.0, ui.visuals().weak_text_color()))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        if !language.is_empty() {
+                            ui.small(egui::RichText::new(language).weak().monospace());
+                        }
+                        ui.label(egui::RichText::new(code).monospace().size(12.0));
+                    });
+            }
+            note_ops::NoteBlock::Callout { kind, lines } => {
+                let (accent, bg) = match kind {
+                    note_ops::CalloutKind::Warning => (
+                        egui::Color32::from_rgb(217, 119, 6),
+                        if dark {
+                            egui::Color32::from_rgba_unmultiplied(217, 119, 6, 30)
+                        } else {
+                            egui::Color32::from_rgb(255, 251, 235)
+                        },
+                    ),
+                    note_ops::CalloutKind::Tip => (
+                        egui::Color32::from_rgb(22, 163, 74),
+                        if dark {
+                            egui::Color32::from_rgba_unmultiplied(22, 163, 74, 30)
+                        } else {
+                            egui::Color32::from_rgb(240, 253, 244)
+                        },
+                    ),
+                    note_ops::CalloutKind::Important => (
+                        egui::Color32::from_rgb(124, 58, 237),
+                        if dark {
+                            egui::Color32::from_rgba_unmultiplied(124, 58, 237, 30)
+                        } else {
+                            egui::Color32::from_rgb(245, 243, 255)
+                        },
+                    ),
+                    note_ops::CalloutKind::Note => (
+                        egui::Color32::from_rgb(37, 99, 235),
+                        if dark {
+                            egui::Color32::from_rgba_unmultiplied(37, 99, 235, 30)
+                        } else {
+                            egui::Color32::from_rgb(239, 246, 255)
+                        },
+                    ),
+                };
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(egui::Stroke::new(1.5, accent))
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.colored_label(accent, kind.label());
+                        for line_spans in lines {
+                            render_inline_spans_ui(ui, line_spans, 13.0, clicked_wikilink);
+                        }
+                    });
+            }
+            note_ops::NoteBlock::Table { headers, rows } => {
+                egui::Grid::new(("md_preview_tbl", bi))
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for h in headers {
+                            ui.strong(note_ops::spans_to_plain(h));
+                        }
+                        ui.end_row();
+                        for row in rows {
+                            for cell in row {
+                                render_inline_spans_ui(ui, cell, 12.5, clicked_wikilink);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            }
+            note_ops::NoteBlock::HorizontalRule => {
+                ui.separator();
+            }
+        }
+        ui.add_space(3.0);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CheckItem {
@@ -308,6 +517,18 @@ struct NoteApp {
     cached_forward_links: Vec<(String, Option<(usize, usize)>)>,
     index_dirty: bool,
     cached_sel: (usize, usize),
+    // Raster image cache, live Markdown preview, and Freehand Ink sketch state.
+    image_cache: ImageTextureCache,
+    show_md_preview: bool,
+    show_ink_panel: bool,
+    ink_canvas: note_ops::InkCanvas,
+    ink_color_hex: String,
+    ink_width: f32,
+    ink_erase_mode: bool,
+    active_ink_stroke: Option<note_ops::InkStroke>,
+    next_ink_id: u64,
+    preview_image_path: Option<String>,
+    preview_image_error: Option<String>,
 }
 
 impl NoteApp {
@@ -381,6 +602,17 @@ impl NoteApp {
             cached_forward_links: Vec::new(),
             index_dirty: true,
             cached_sel: (0, 0),
+            image_cache: ImageTextureCache::new(),
+            show_md_preview: false,
+            show_ink_panel: false,
+            ink_canvas: note_ops::InkCanvas::new(560.0, 220.0),
+            ink_color_hex: "#111827".into(),
+            ink_width: 2.5,
+            ink_erase_mode: false,
+            active_ink_stroke: None,
+            next_ink_id: 1,
+            preview_image_path: None,
+            preview_image_error: None,
         };
         app.ensure_cache();
         app
@@ -624,7 +856,12 @@ impl NoteApp {
             "{}.html",
             note_ops::sanitize_attachment_filename(&page.title)
         );
-        let html = note_ops::export_note_html(&page.title, &page.body, &page.tags, None);
+        let ink_opt = if self.ink_canvas.strokes.is_empty() {
+            None
+        } else {
+            Some(&self.ink_canvas)
+        };
+        let html = note_ops::export_note_html(&page.title, &page.body, &page.tags, ink_opt);
         let Some(p) = pick_save_file("HTML", &["html"], &default_name) else {
             return;
         };
@@ -853,6 +1090,34 @@ impl eframe::App for NoteApp {
                 if ui.small_button("Attach File").clicked() {
                     self.attach_file();
                 }
+                if ui
+                    .small_button("Insert Image Preview")
+                    .on_hover_text("Load and preview a local raster image (PNG/JPEG/BMP/WebP)")
+                    .clicked()
+                    && let Some(p) = pick_open_file("Image", &["png", "jpg", "jpeg", "bmp", "webp"])
+                {
+                    let p_str = p.display().to_string();
+                    self.image_cache.remove(&p_str);
+                    match self.image_cache.get_or_load_file(&ctx, &p) {
+                        Ok(_) => {
+                            self.preview_image_path = Some(p_str.clone());
+                            self.preview_image_error = None;
+                            self.set_ok(format!("Loaded image preview: {p_str}"));
+                        }
+                        Err(err) => {
+                            self.preview_image_path = Some(p_str);
+                            self.preview_image_error = Some(err.clone());
+                            self.set_err(format!("Image load failed: {err}"));
+                        }
+                    }
+                }
+                ui.separator();
+                ui.toggle_value(&mut self.show_md_preview, "MD Preview")
+                    .on_hover_text(
+                        "Toggle live Markdown/Rich preview with clickable [[WikiLinks]]",
+                    );
+                ui.toggle_value(&mut self.show_ink_panel, "Sketch / Ink")
+                    .on_hover_text("Toggle freehand Ink sketch canvas");
             });
         });
 
@@ -1143,6 +1408,8 @@ impl eframe::App for NoteApp {
         egui::CentralPanel::default().show(ui, |ui| {
             let mut jump_target: Option<(usize, usize)> = None;
             let mut create_link: Option<String> = None;
+            let mut export_ink_html = false;
+            let mut clear_img_preview = false;
             let mut page_edited = false;
             let mut text_changed = false;
             let mut text_gained_focus = false;
@@ -1233,6 +1500,186 @@ impl eframe::App for NoteApp {
                             }
                         }
                     });
+                }
+
+                // Live Markdown / Rich Preview panel.
+                if self.show_md_preview {
+                    ui.separator();
+                    ui.strong("Live Markdown Preview");
+                    let mut preview_link: Option<String> = None;
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("note_md_preview_scroll")
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                render_md_preview(ui, &page.body, &mut preview_link);
+                            });
+                    });
+                    if let Some(lnk) = preview_link {
+                        create_link = Some(lnk);
+                    }
+                }
+
+                // Optional local raster image preview.
+                if let Some(ref img_path_str) = self.preview_image_path {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.strong("Image Preview");
+                        ui.small(img_path_str);
+                        if ui.small_button("Clear").clicked() {
+                            clear_img_preview = true;
+                        }
+                    });
+                    match self
+                        .image_cache
+                        .get_or_load_file(&ctx, std::path::Path::new(img_path_str))
+                    {
+                        Ok(tex) => {
+                            let nat = tex.size_vec2();
+                            let max_w = ui.available_width().clamp(120.0, 560.0);
+                            let max_h = 260.0;
+                            let scale = (max_w / nat.x.max(1.0))
+                                .min(max_h / nat.y.max(1.0))
+                                .min(1.0);
+                            let draw_size = egui::vec2(nat.x * scale, nat.y * scale);
+                            ui.add(egui::Image::new(tex).fit_to_exact_size(draw_size));
+                        }
+                        Err(err) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(220, 38, 38),
+                                format!("Image error: {err}"),
+                            );
+                        }
+                    }
+                } else if let Some(ref err) = self.preview_image_error {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 38, 38),
+                        format!("Image error: {err}"),
+                    );
+                }
+
+                // Freehand Ink / Sketch canvas panel.
+                if self.show_ink_panel {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("Freehand Sketch / Ink");
+                        for (label, hex) in INK_COLORS {
+                            let col = parse_hex_to_color32(hex);
+                            let selected = !self.ink_erase_mode && self.ink_color_hex == *hex;
+                            let btn =
+                                egui::Button::new(egui::RichText::new("●").color(col).strong())
+                                    .selected(selected);
+                            if ui.add(btn).on_hover_text(*label).clicked() {
+                                self.ink_color_hex = (*hex).to_string();
+                                self.ink_erase_mode = false;
+                            }
+                        }
+                        ui.small("W:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.ink_width)
+                                .range(0.5..=24.0)
+                                .speed(0.2),
+                        );
+                        ui.toggle_value(&mut self.ink_erase_mode, "Erase");
+                        if ui.small_button("Undo").clicked() {
+                            self.ink_canvas.undo();
+                        }
+                        if ui.small_button("Redo").clicked() {
+                            self.ink_canvas.redo();
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            self.ink_canvas.strokes.clear();
+                            self.active_ink_stroke = None;
+                        }
+                        if ui
+                            .small_button("Export SVG to HTML")
+                            .on_hover_text("Export active note with embedded sketch SVG as HTML")
+                            .clicked()
+                        {
+                            export_ink_html = true;
+                        }
+                        ui.small(format!("{} stroke(s)", self.ink_canvas.strokes.len()));
+                    });
+
+                    let desired = egui::vec2(self.ink_canvas.width, self.ink_canvas.height);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
+                    let painter = ui.painter_at(rect);
+                    let bg = if ui.visuals().dark_mode {
+                        egui::Color32::from_rgb(24, 30, 42)
+                    } else {
+                        egui::Color32::WHITE
+                    };
+                    painter.rect_filled(rect, 4.0, bg);
+                    painter.rect_stroke(
+                        rect,
+                        4.0,
+                        egui::Stroke::new(1.0, ui.visuals().weak_text_color()),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let local = pos - rect.min;
+                        if self.ink_erase_mode {
+                            if resp.clicked() || resp.dragged() {
+                                let radius = (self.ink_width * 2.5).max(10.0);
+                                self.ink_canvas.erase_near(local.x, local.y, radius);
+                            }
+                        } else if resp.drag_started() {
+                            let id = self.next_ink_id;
+                            self.next_ink_id += 1;
+                            self.active_ink_stroke = Some(note_ops::InkStroke {
+                                id,
+                                color_hex: self.ink_color_hex.clone(),
+                                width: self.ink_width,
+                                points: vec![note_ops::InkPoint {
+                                    x: local.x,
+                                    y: local.y,
+                                    pressure: 1.0,
+                                }],
+                            });
+                        } else if resp.dragged()
+                            && let Some(ref mut stroke) = self.active_ink_stroke
+                        {
+                            stroke.points.push(note_ops::InkPoint {
+                                x: local.x,
+                                y: local.y,
+                                pressure: 1.0,
+                            });
+                        }
+                    }
+                    if resp.drag_stopped()
+                        && let Some(stroke) = self.active_ink_stroke.take()
+                    {
+                        self.ink_canvas.add_stroke(stroke);
+                    }
+
+                    for stroke in &self.ink_canvas.strokes {
+                        let col = parse_hex_to_color32(&stroke.color_hex);
+                        let pts: Vec<egui::Pos2> = stroke
+                            .points
+                            .iter()
+                            .map(|p| rect.min + egui::vec2(p.x, p.y))
+                            .collect();
+                        if pts.len() >= 2 {
+                            painter
+                                .add(egui::Shape::line(pts, egui::Stroke::new(stroke.width, col)));
+                        } else if let Some(&pt) = pts.first() {
+                            painter.circle_filled(pt, (stroke.width * 0.5).max(1.0), col);
+                        }
+                    }
+                    if let Some(ref stroke) = self.active_ink_stroke {
+                        let col = parse_hex_to_color32(&stroke.color_hex);
+                        let pts: Vec<egui::Pos2> = stroke
+                            .points
+                            .iter()
+                            .map(|p| rect.min + egui::vec2(p.x, p.y))
+                            .collect();
+                        if pts.len() >= 2 {
+                            painter
+                                .add(egui::Shape::line(pts, egui::Stroke::new(stroke.width, col)));
+                        }
+                    }
                 }
 
                 ui.separator();
@@ -1410,6 +1857,13 @@ impl eframe::App for NoteApp {
             }
             if let Some(title) = create_link {
                 self.create_and_jump_wikilink(title);
+            }
+            if clear_img_preview {
+                self.preview_image_path = None;
+                self.preview_image_error = None;
+            }
+            if export_ink_html {
+                self.export_active_html();
             }
         });
     }

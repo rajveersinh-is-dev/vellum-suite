@@ -12,8 +12,9 @@ use vellum_core::{ColorRgba, HistoryStack, PageSize, SuitePreferences};
 use vellum_pdf::{PdfDocument, PdfFont, PdfPage, estimate_text_width};
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
-    apply_vellum_theme, draw_app_header, draw_command_palette, draw_status_bar, pick_open_file,
-    pick_save_file, run_vellum_app, to_egui_color,
+    ImageTextureCache, apply_vellum_theme, decode_image_file, draw_app_header,
+    draw_command_palette, draw_status_bar, pick_open_file, pick_save_file, run_vellum_app,
+    to_egui_color,
 };
 
 const MIN_FRAME_W: f32 = 36.0;
@@ -92,6 +93,10 @@ fn default_columns() -> u8 {
     1
 }
 
+fn default_leading_ratio() -> f32 {
+    1.25
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LayoutFrame {
     id: u64,
@@ -113,6 +118,10 @@ struct LayoutFrame {
     align: TextAlign,
     #[serde(default = "default_columns")]
     columns: u8,
+    #[serde(default = "default_leading_ratio")]
+    leading_ratio: f32,
+    #[serde(default)]
+    tracking_em: f32,
     #[serde(default)]
     image_path: Option<String>,
 }
@@ -125,6 +134,12 @@ impl LayoutFrame {
             } else {
                 ColorRgba::BLACK
             })
+    }
+
+    fn typography_metrics(&self) -> press_ops::TypographyMetrics {
+        press_ops::TypographyMetrics::new(self.font_size)
+            .with_leading(self.leading_ratio)
+            .with_tracking_em(self.tracking_em)
     }
 
     fn pdf_font(&self) -> PdfFont {
@@ -188,8 +203,28 @@ fn new_frame(
             TextAlign::Left
         },
         columns: 1,
+        leading_ratio: default_leading_ratio(),
+        tracking_em: 0.0,
         image_path: None,
     }
+}
+
+/// Computes an aspect-ratio-preserving `(x, y, w, h)` rect fitted inside `bounds`.
+fn fit_box_preserving_aspect(
+    bx: f32,
+    by: f32,
+    bw: f32,
+    bh: f32,
+    img_w: f32,
+    img_h: f32,
+) -> (f32, f32, f32, f32) {
+    if img_w <= 0.0 || img_h <= 0.0 || bw <= 0.0 || bh <= 0.0 {
+        return (bx, by, bw.max(1.0), bh.max(1.0));
+    }
+    let scale = (bw / img_w).min(bh / img_h);
+    let w = (img_w * scale).max(1.0);
+    let h = (img_h * scale).max(1.0);
+    (bx + (bw - w) * 0.5, by + (bh - h) * 0.5, w, h)
 }
 
 fn snap_pt(val: f32, snap: bool) -> f32 {
@@ -345,6 +380,7 @@ fn wrap_pdf_lines(text: &str, font: PdfFont, size_pt: f32, max_width_pt: f32) ->
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_aligned_pdf_lines(
     page: &mut PdfPage,
     text: &str,
@@ -354,11 +390,13 @@ fn draw_aligned_pdf_lines(
     max_y_bottom: f32,
     font: PdfFont,
     size_pt: f32,
+    leading_ratio: f32,
     align: TextAlign,
     color: ColorRgba,
 ) {
     let lines = wrap_pdf_lines(text, font, size_pt, w);
-    let step = (size_pt * 1.32).max(size_pt + 1.0);
+    let metrics = press_ops::TypographyMetrics::new(size_pt).with_leading(leading_ratio);
+    let step = metrics.line_height_pt().max(size_pt + 1.0);
     let mut cy = y_top;
     for line in lines {
         if cy + size_pt > max_y_bottom {
@@ -507,8 +545,13 @@ impl Publication {
     }
 
     fn to_pdf(&self) -> PdfDocument {
+        self.to_pdf_with_warnings().0
+    }
+
+    fn to_pdf_with_warnings(&self) -> (PdfDocument, Vec<String>) {
         let (pw, ph) = self.page_size.dimensions_pt();
         let bleed = self.bleed_pt.max(0.0);
+        let mut warnings = Vec::new();
         let mut doc = PdfDocument::new(&self.title);
         doc.set_creator("Vellum Press");
         doc.set_subject(format!(
@@ -518,7 +561,7 @@ impl Publication {
             if self.use_cmyk { " (CMYK)" } else { "" }
         ));
         let pages: &[Vec<LayoutFrame>] = &self.pages;
-        for frames in pages {
+        for (page_idx, frames) in pages.iter().enumerate() {
             let mut page = PdfPage::new(pw + bleed * 2.0, ph + bleed * 2.0);
             if bleed > 0.0 {
                 page.set_bleed_pt(bleed);
@@ -535,38 +578,99 @@ impl Publication {
                 let fg = f.effective_text_color();
                 let font = f.pdf_font();
                 if f.kind == FrameKind::ImagePlaceholder {
-                    let cross = ColorRgba::rgb(148, 163, 184);
-                    page.draw_dashed_line(
-                        fx + 6.0,
-                        fy + 6.0,
-                        fx + f.w - 6.0,
-                        fy + f.h - 6.0,
-                        cross,
-                        0.75,
-                        4.0,
-                    );
-                    page.draw_dashed_line(
-                        fx + f.w - 6.0,
-                        fy + 6.0,
-                        fx + 6.0,
-                        fy + f.h - 6.0,
-                        cross,
-                        0.75,
-                        4.0,
-                    );
-                    let caption = format!("[IMAGE] {}\n{}", f.content, f.display_image_name());
-                    draw_aligned_pdf_lines(
-                        &mut page,
-                        &caption,
-                        fx + 12.0,
-                        fy + (f.h * 0.5 - f.font_size * 1.3).max(8.0),
-                        (f.w - 24.0).max(20.0),
-                        fy + f.h - 6.0,
-                        font,
-                        f.font_size.min(18.0),
-                        TextAlign::Center,
-                        ColorRgba::rgb(51, 65, 85),
-                    );
+                    let mut embedded = false;
+                    if let Some(path_str) = f
+                        .image_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        match decode_image_file(std::path::Path::new(path_str)) {
+                            Ok(decoded) => {
+                                let (ix, iy, iw, ih) = fit_box_preserving_aspect(
+                                    fx,
+                                    fy,
+                                    f.w,
+                                    f.h,
+                                    decoded.width as f32,
+                                    decoded.height as f32,
+                                );
+                                let has_alpha = decoded.rgba.chunks_exact(4).any(|px| px[3] < 255);
+                                let draw_res = if has_alpha {
+                                    page.draw_image_rgba(
+                                        ix,
+                                        iy,
+                                        iw,
+                                        ih,
+                                        decoded.width,
+                                        decoded.height,
+                                        &decoded.rgba,
+                                    )
+                                } else {
+                                    let rgb = decoded.to_rgb();
+                                    page.draw_image_rgb(
+                                        ix,
+                                        iy,
+                                        iw,
+                                        ih,
+                                        decoded.width,
+                                        decoded.height,
+                                        &rgb,
+                                    )
+                                };
+                                match draw_res {
+                                    Ok(()) => embedded = true,
+                                    Err(e) => warnings.push(format!(
+                                        "P{} frame #{}: failed to embed '{}': {e}",
+                                        page_idx + 1,
+                                        f.id,
+                                        f.display_image_name()
+                                    )),
+                                }
+                            }
+                            Err(e) => warnings.push(format!(
+                                "P{} frame #{}: missing/invalid image '{}': {e}",
+                                page_idx + 1,
+                                f.id,
+                                f.display_image_name()
+                            )),
+                        }
+                    }
+                    if !embedded {
+                        let cross = ColorRgba::rgb(148, 163, 184);
+                        page.draw_dashed_line(
+                            fx + 6.0,
+                            fy + 6.0,
+                            fx + f.w - 6.0,
+                            fy + f.h - 6.0,
+                            cross,
+                            0.75,
+                            4.0,
+                        );
+                        page.draw_dashed_line(
+                            fx + f.w - 6.0,
+                            fy + 6.0,
+                            fx + 6.0,
+                            fy + f.h - 6.0,
+                            cross,
+                            0.75,
+                            4.0,
+                        );
+                        let caption = format!("[IMAGE] {}\n{}", f.content, f.display_image_name());
+                        draw_aligned_pdf_lines(
+                            &mut page,
+                            &caption,
+                            fx + 12.0,
+                            fy + (f.h * 0.5 - f.font_size * 1.3).max(8.0),
+                            (f.w - 24.0).max(20.0),
+                            fy + f.h - 6.0,
+                            font,
+                            f.font_size.min(18.0),
+                            f.leading_ratio,
+                            TextAlign::Center,
+                            ColorRgba::rgb(51, 65, 85),
+                        );
+                    }
                 } else {
                     let cols = f.columns.clamp(1, 3);
                     let pad = 12.0;
@@ -585,6 +689,7 @@ impl Publication {
                             fy + f.h - 6.0,
                             font,
                             f.font_size,
+                            f.leading_ratio,
                             f.align,
                             fg,
                         );
@@ -607,7 +712,7 @@ impl Publication {
             }
             doc.add_page(page);
         }
-        doc
+        (doc, warnings)
     }
 }
 
@@ -828,6 +933,7 @@ struct PressApp {
     custom_h: f32,
     status: String,
     prefs: SuitePreferences,
+    image_cache: ImageTextureCache,
 }
 
 impl PressApp {
@@ -863,6 +969,7 @@ impl PressApp {
             custom_h: 792.0,
             status: "Ready (offline) — Drag frames or bottom-right handle to resize".into(),
             prefs,
+            image_cache: ImageTextureCache::new(),
         }
     }
 
@@ -993,11 +1100,17 @@ impl PressApp {
         let Some(p) = pick_save_file("PDF", &["pdf"], "print.pdf") else {
             return;
         };
-        match self.pub_.to_pdf().save(&p) {
+        let (pdf, warnings) = self.pub_.to_pdf_with_warnings();
+        match pdf.save(&p) {
             Ok(()) => {
                 let mode = if self.pub_.use_cmyk { "CMYK" } else { "RGB" };
+                let warn_suffix = if warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — Warning(s): {}", warnings.join("; "))
+                };
                 self.status = format!(
-                    "Exported {mode} print PDF ({} page(s), bleed {:.0}pt) to {}",
+                    "Exported {mode} print PDF ({} page(s), bleed {:.0}pt) to {}{warn_suffix}",
                     self.pub_.pages.len(),
                     self.pub_.bleed_pt,
                     p.display()
@@ -1649,18 +1762,29 @@ impl eframe::App for PressApp {
                             ui.label(format!("Image: {}", frame.display_image_name()));
                             ui.horizontal(|ui| {
                                 if ui.button("Pick Image...").clicked()
-                                    && let Some(path) = pick_open_file(
-                                        "Images",
-                                        &["png", "jpg", "jpeg", "svg", "webp", "bmp"],
-                                    )
+                                    && let Some(path) =
+                                        pick_open_file("Images", &["png", "jpg", "jpeg", "bmp"])
                                 {
+                                    if let Some(old) = frame.image_path.take() {
+                                        self.image_cache.remove(&old);
+                                    }
                                     let s = path.to_string_lossy().to_string();
                                     frame.image_path = Some(s.clone());
                                     dirty_change = true;
-                                    status_msg = Some(format!("Attached image path: {s}"));
+                                    match self.image_cache.get_or_load_file(&ctx, &path) {
+                                        Ok(_) => {
+                                            status_msg = Some(format!("Loaded image: {s}"));
+                                        }
+                                        Err(e) => {
+                                            status_msg =
+                                                Some(format!("Image path set (warning: {e})"));
+                                        }
+                                    }
                                 }
                                 if frame.image_path.is_some() && ui.button("Clear").clicked() {
-                                    frame.image_path = None;
+                                    if let Some(old) = frame.image_path.take() {
+                                        self.image_cache.remove(&old);
+                                    }
                                     dirty_change = true;
                                 }
                             });
@@ -1709,6 +1833,32 @@ impl eframe::App for PressApp {
                                 dirty_change = true;
                             }
                         });
+                        ui.horizontal(|ui| {
+                            dirty_change |= ui
+                                .add(
+                                    egui::DragValue::new(&mut frame.leading_ratio)
+                                        .range(0.8..=3.0)
+                                        .speed(0.05)
+                                        .prefix("Leading ")
+                                        .suffix("×"),
+                                )
+                                .changed();
+                            dirty_change |= ui
+                                .add(
+                                    egui::DragValue::new(&mut frame.tracking_em)
+                                        .range(-0.1..=0.5)
+                                        .speed(0.01)
+                                        .prefix("Tracking ")
+                                        .suffix("em"),
+                                )
+                                .changed();
+                        });
+                        let metrics = frame.typography_metrics();
+                        ui.small(format!(
+                            "Line height: {:.1} pt  |  Char spacing: {:.2} pt",
+                            metrics.line_height_pt(),
+                            metrics.char_spacing_pt()
+                        ));
                         ui.horizontal(|ui| {
                             ui.label("Align");
                             for al in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
@@ -2154,45 +2304,97 @@ impl eframe::App for PressApp {
                         let font_id = egui::FontId::proportional(font_sz);
 
                         if f.kind == FrameKind::ImagePlaceholder {
-                            let cross = egui::Stroke::new(
-                                1.0,
-                                egui::Color32::from_rgba_unmultiplied(100, 116, 139, 130),
-                            );
-                            fp.line_segment(
-                                [
-                                    fr.left_top() + egui::vec2(4.0, 4.0),
-                                    fr.right_bottom() - egui::vec2(4.0, 4.0),
-                                ],
-                                cross,
-                            );
-                            fp.line_segment(
-                                [
-                                    fr.right_top() + egui::vec2(-4.0, 4.0),
-                                    fr.left_bottom() + egui::vec2(4.0, -4.0),
-                                ],
-                                cross,
-                            );
-                            let caption =
-                                format!("[IMAGE] {}\n{}", f.content, f.display_image_name());
-                            let mut job = egui::text::LayoutJob::default();
-                            job.wrap.max_width = (fr.width() - 16.0).max(20.0);
-                            job.halign = egui::Align::Center;
-                            job.append(
-                                &caption,
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: egui::FontId::proportional(font_sz.min(16.0)),
-                                    color: egui::Color32::from_rgb(51, 65, 85),
-                                    ..Default::default()
-                                },
-                            );
-                            let galley = fp.layout_job(job);
-                            let y = fr.center().y - galley.size().y * 0.5;
-                            fp.galley(
-                                egui::pos2(fr.center().x, y),
-                                galley,
-                                egui::Color32::from_rgb(51, 65, 85),
-                            );
+                            let mut drew_image = false;
+                            let mut img_err: Option<String> = None;
+                            if let Some(path_str) = f
+                                .image_path
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                match self
+                                    .image_cache
+                                    .get_or_load_file(&ctx, std::path::Path::new(path_str))
+                                {
+                                    Ok(tex) => {
+                                        let sz = tex.size_vec2();
+                                        let (ix, iy, iw, ih) = fit_box_preserving_aspect(
+                                            fr.left(),
+                                            fr.top(),
+                                            fr.width(),
+                                            fr.height(),
+                                            sz.x,
+                                            sz.y,
+                                        );
+                                        let dest = egui::Rect::from_min_size(
+                                            egui::pos2(ix, iy),
+                                            egui::vec2(iw, ih),
+                                        );
+                                        let uv = egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        );
+                                        fp.image(tex.id(), dest, uv, egui::Color32::WHITE);
+                                        drew_image = true;
+                                    }
+                                    Err(err) => {
+                                        img_err = Some(err);
+                                    }
+                                }
+                            }
+                            if !drew_image {
+                                let cross = egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgba_unmultiplied(100, 116, 139, 130),
+                                );
+                                fp.line_segment(
+                                    [
+                                        fr.left_top() + egui::vec2(4.0, 4.0),
+                                        fr.right_bottom() - egui::vec2(4.0, 4.0),
+                                    ],
+                                    cross,
+                                );
+                                fp.line_segment(
+                                    [
+                                        fr.right_top() + egui::vec2(-4.0, 4.0),
+                                        fr.left_bottom() + egui::vec2(4.0, -4.0),
+                                    ],
+                                    cross,
+                                );
+                                let (caption, text_col) = if let Some(err) = img_err {
+                                    (
+                                        format!(
+                                            "[MISSING IMAGE] {}\n{err}",
+                                            f.display_image_name()
+                                        ),
+                                        egui::Color32::from_rgb(185, 28, 28),
+                                    )
+                                } else {
+                                    (
+                                        format!(
+                                            "[IMAGE] {}\n{}",
+                                            f.content,
+                                            f.display_image_name()
+                                        ),
+                                        egui::Color32::from_rgb(51, 65, 85),
+                                    )
+                                };
+                                let mut job = egui::text::LayoutJob::default();
+                                job.wrap.max_width = (fr.width() - 16.0).max(20.0);
+                                job.halign = egui::Align::Center;
+                                job.append(
+                                    &caption,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(font_sz.min(16.0)),
+                                        color: text_col,
+                                        ..Default::default()
+                                    },
+                                );
+                                let galley = fp.layout_job(job);
+                                let y = fr.center().y - galley.size().y * 0.5;
+                                fp.galley(egui::pos2(fr.center().x, y), galley, text_col);
+                            }
                         } else {
                             let cols = f.columns.clamp(1, 3);
                             let pad = 12.0 * zoom;
@@ -2200,6 +2402,9 @@ impl eframe::App for PressApp {
                             let gap = if cols > 1 { 12.0 * zoom } else { 0.0 };
                             let col_w =
                                 ((inner_w - gap * (cols as f32 - 1.0)) / cols as f32).max(12.0);
+                            let metrics = f.typography_metrics();
+                            let line_h = (metrics.line_height_pt() * zoom).max(font_sz);
+                            let extra_letter_spacing = metrics.char_spacing_pt() * zoom;
                             let chunks = split_into_columns(&f.content, cols);
                             for (ci, chunk) in chunks.iter().enumerate() {
                                 let col_left = fr.left() + pad + ci as f32 * (col_w + gap);
@@ -2213,6 +2418,8 @@ impl eframe::App for PressApp {
                                         font_id: font_id.clone(),
                                         color: fg,
                                         italics: f.italic,
+                                        line_height: Some(line_h),
+                                        extra_letter_spacing,
                                         ..Default::default()
                                     },
                                 );

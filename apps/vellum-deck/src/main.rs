@@ -5,6 +5,7 @@
 //! PPTX/ODP/SVG/PDF/Handout PDF export.
 
 use eframe::egui;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -21,8 +22,9 @@ use vellum_deck_engine::{
 };
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
-    apply_vellum_theme, draw_app_header, draw_chart, draw_command_palette, draw_status_bar,
-    pick_open_file, pick_save_file, run_vellum_app, to_egui_color,
+    ImageTextureCache, apply_vellum_theme, decode_image_file, draw_app_header, draw_chart,
+    draw_command_palette, draw_status_bar, pick_open_file, pick_save_file, run_vellum_app,
+    to_egui_color,
 };
 
 const MIN_SHAPE_W: f32 = 32.0;
@@ -104,6 +106,29 @@ fn format_elapsed(secs: u64) -> String {
     } else {
         format!("{m:02}:{s:02}")
     }
+}
+
+/// Computes an aspect-ratio-preserving destination rect fitted inside `bounds`.
+fn fit_rect_preserving_aspect(bounds: egui::Rect, img_w: f32, img_h: f32) -> egui::Rect {
+    if img_w <= 0.0 || img_h <= 0.0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.width() / img_w).min(bounds.height() / img_h);
+    let w = img_w * scale;
+    let h = img_h * scale;
+    egui::Rect::from_center_size(bounds.center(), egui::vec2(w, h))
+}
+
+fn draw_fitted_image(
+    painter: &egui::Painter,
+    bounds: egui::Rect,
+    tex: &egui::TextureHandle,
+    tint: egui::Color32,
+) {
+    let size = tex.size_vec2();
+    let dest = fit_rect_preserving_aspect(bounds, size.x, size.y);
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    painter.image(tex.id(), dest, uv, tint);
 }
 
 /// Renders true vector geometry for all `ShapeKind` variants using convex
@@ -514,6 +539,10 @@ struct DeckApp {
     resize_origin: Option<(usize, f32, f32, egui::Vec2)>,
     palette_open: bool,
     palette_query: String,
+    image_cache: ImageTextureCache,
+    element_images: HashMap<u64, PathBuf>,
+    anim_preview: deck_ops::AnimationPreviewState,
+    last_anim_tick: Option<Instant>,
 }
 
 impl DeckApp {
@@ -552,6 +581,10 @@ impl DeckApp {
             resize_origin: None,
             palette_open: false,
             palette_query: String::new(),
+            image_cache: ImageTextureCache::new(),
+            element_images: HashMap::new(),
+            anim_preview: deck_ops::AnimationPreviewState::new(),
+            last_anim_tick: None,
         }
     }
 
@@ -659,6 +692,10 @@ impl DeckApp {
         self.show_notes = false;
         self.present_started = None;
         self.clear_selection();
+        self.element_images.clear();
+        self.image_cache.clear();
+        self.anim_preview.reset();
+        self.last_anim_tick = None;
         self.status = "Created new presentation".into();
     }
 
@@ -710,11 +747,68 @@ impl DeckApp {
         self.push_undo();
         let slide = &mut self.deck.slides[self.deck.active_slide];
         for idx in to_remove.iter().rev() {
-            slide.elements.remove(*idx);
+            let removed = slide.elements.remove(*idx);
+            self.element_images.remove(&removed.id);
         }
         let n = to_remove.len();
         self.clear_selection();
         self.status = format!("Deleted {n} shape{}", if n == 1 { "" } else { "s" });
+    }
+
+    fn insert_image(&mut self, ctx: &egui::Context) {
+        let Some(path) = pick_open_file("Images", &["png", "jpg", "jpeg", "bmp"]) else {
+            return;
+        };
+        let decoded = match decode_image_file(&path) {
+            Ok(img) => img,
+            Err(e) => {
+                self.status = format!("Image insert failed: {e}");
+                return;
+            }
+        };
+        let max_w = 320.0_f32;
+        let max_h = 240.0_f32;
+        let scale = (max_w / decoded.width.max(1) as f32)
+            .min(max_h / decoded.height.max(1) as f32)
+            .min(1.0);
+        let w = (decoded.width as f32 * scale).clamp(MIN_SHAPE_W, max_w);
+        let h = (decoded.height as f32 * scale).clamp(MIN_SHAPE_H, max_h);
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Image".into());
+
+        self.push_undo();
+        let sx = self.deck.snap((SLIDE_WIDTH - w) * 0.5);
+        let sy = self.deck.snap((SLIDE_HEIGHT - h) * 0.5);
+        let id = vellum_core::next_id();
+        let s = &mut self.deck.slides[self.deck.active_slide];
+        s.elements.push(SlideElement {
+            id,
+            x: sx,
+            y: sy,
+            w,
+            h,
+            text: label.clone(),
+            shape: ShapeKind::Rectangle,
+            fill: ColorRgba::WHITE,
+            stroke: ColorRgba::rgb(203, 213, 225),
+            text_color: ColorRgba::rgb(15, 23, 42),
+            font_size: 12.0,
+            group_id: None,
+        });
+        let idx = s.elements.len() - 1;
+        let key = path.to_string_lossy().into_owned();
+        self.element_images.insert(id, path.clone());
+        if let Err(e) = self.image_cache.get_or_load_file(ctx, &path) {
+            self.status = format!("Inserted image '{label}' (texture warning: {e})");
+        } else {
+            self.status = format!(
+                "Inserted image '{label}' ({}×{} px) [{key}]",
+                decoded.width, decoded.height
+            );
+        }
+        self.select_single(idx);
     }
 
     fn paste_interop(&mut self) {
@@ -1141,6 +1235,8 @@ impl DeckApp {
             let mut y_val = self.deck.slides[self.deck.active_slide].elements[si].y;
             let mut w_val = self.deck.slides[self.deck.active_slide].elements[si].w;
             let mut h_val = self.deck.slides[self.deck.active_slide].elements[si].h;
+            let el_id = self.deck.slides[self.deck.active_slide].elements[si].id;
+            let mut rot_deg = self.deck.slides[self.deck.active_slide].element_rotation(el_id);
             let cur_fill = self.deck.slides[self.deck.active_slide].elements[si].fill;
             let cur_group = self.deck.slides[self.deck.active_slide].elements[si].group_id;
 
@@ -1274,9 +1370,27 @@ impl DeckApp {
                 geom_undo |= rh.gained_focus() || rh.drag_started();
                 geom_changed |= rh.changed();
             });
+            let mut rot_undo = false;
+            let mut rot_changed = false;
+            ui.horizontal(|ui| {
+                ui.label("Rotate:");
+                let rr = ui.add(
+                    egui::Slider::new(&mut rot_deg, -180.0..=180.0)
+                        .suffix("°")
+                        .step_by(1.0),
+                );
+                rot_undo |= rr.drag_started() || rr.gained_focus();
+                rot_changed |= rr.changed();
+                if rot_deg.abs() > 0.01 && ui.small_button("0°").clicked() {
+                    rot_deg = 0.0;
+                    rot_undo = true;
+                    rot_changed = true;
+                }
+            });
 
             if push_before_edit
                 || geom_undo
+                || rot_undo
                 || shape_changed
                 || new_fill.is_some()
                 || new_text_color.is_some()
@@ -1304,6 +1418,15 @@ impl DeckApp {
                 el.y = y_val;
                 el.w = w_val.max(MIN_SHAPE_W);
                 el.h = h_val.max(MIN_SHAPE_H);
+                self.dirty = true;
+            }
+            if rot_changed {
+                let sel = self.selected_indices_for_ops();
+                deck_ops::set_selected_rotation(
+                    &mut self.deck.slides[self.deck.active_slide],
+                    &sel,
+                    rot_deg,
+                );
                 self.dirty = true;
             }
 
@@ -1688,6 +1811,8 @@ impl DeckApp {
         let el_painter = ui.painter_at(xf.rect);
         let el_count = self.deck.slides[slide_idx].elements.len();
         let shift_down = ui.input(|i| i.modifiers.shift);
+        let preview_active = self.anim_preview.playing || self.anim_preview.elapsed_ms > 0;
+        let ctx = ui.ctx().clone();
         let mut clicked_el: Option<usize> = None;
         let mut drag_started_el: Option<usize> = None;
         let mut drag_delta_el: Option<(usize, egui::Vec2)> = None;
@@ -1695,10 +1820,21 @@ impl DeckApp {
 
         for ei in 0..el_count {
             let el = &self.deck.slides[slide_idx].elements[ei];
-            let er = xf.rect_to_screen(el.x, el.y, el.w, el.h);
+            let anim_xf = if preview_active {
+                self.anim_preview
+                    .transform_for_element(&self.deck.slides[slide_idx], el.id)
+            } else {
+                deck_ops::ElementAnimTransform::default()
+            };
+            let base_er = xf.rect_to_screen(el.x, el.y, el.w, el.h);
+            let er = egui::Rect::from_center_size(
+                base_er.center() + egui::vec2(anim_xf.dx * xf.scale, anim_xf.dy * xf.scale),
+                base_er.size() * anim_xf.scale.max(0.01),
+            );
+            let alpha = anim_xf.alpha.clamp(0.0, 1.0);
             let is_selected = self.selected_els.contains(&ei) || self.sel_el == Some(ei);
             let resp = ui.interact(
-                er,
+                base_er,
                 egui::Id::unique(("deck_el", el.id)),
                 egui::Sense::click_and_drag(),
             );
@@ -1715,36 +1851,79 @@ impl DeckApp {
                 drag_stopped = true;
             }
 
-            draw_vector_shape(
-                &el_painter,
-                er,
-                el.shape,
-                to_egui_color(el.fill),
-                egui::Stroke::new(
-                    if is_selected {
-                        2.2
-                    } else {
-                        (1.5 * xf.scale).max(0.8)
-                    },
-                    to_egui_color(el.stroke),
-                ),
-                xf.scale,
-            );
-
-            if !el.text.is_empty() {
-                let text_center = match el.shape {
-                    ShapeKind::Callout => egui::pos2(
-                        er.center().x,
-                        er.top() + (er.height() - (er.height() * 0.24).clamp(6.0, 22.0)) * 0.5,
+            if let Some(img_path) = self.element_images.get(&el.id) {
+                el_painter.rect_filled(er, 0.0, to_egui_color(el.fill).linear_multiply(alpha));
+                match self.image_cache.get_or_load_file(&ctx, img_path) {
+                    Ok(tex) => {
+                        let tint = egui::Color32::WHITE.linear_multiply(alpha);
+                        draw_fitted_image(&el_painter, er, tex, tint);
+                    }
+                    Err(err) => {
+                        el_painter.text(
+                            er.center(),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{}\n({err})", el.text),
+                            egui::FontId::proportional((10.0 * xf.scale).max(7.5)),
+                            egui::Color32::from_rgb(185, 28, 28).linear_multiply(alpha),
+                        );
+                    }
+                }
+                el_painter.rect_stroke(
+                    er,
+                    0.0,
+                    egui::Stroke::new(
+                        if is_selected {
+                            2.2
+                        } else {
+                            (1.0 * xf.scale).max(0.75)
+                        },
+                        to_egui_color(el.stroke).linear_multiply(alpha),
                     ),
-                    _ => er.center(),
-                };
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                draw_vector_shape(
+                    &el_painter,
+                    er,
+                    el.shape,
+                    to_egui_color(el.fill).linear_multiply(alpha),
+                    egui::Stroke::new(
+                        if is_selected {
+                            2.2
+                        } else {
+                            (1.5 * xf.scale).max(0.8)
+                        },
+                        to_egui_color(el.stroke).linear_multiply(alpha),
+                    ),
+                    xf.scale,
+                );
+
+                if !el.text.is_empty() {
+                    let text_center = match el.shape {
+                        ShapeKind::Callout => egui::pos2(
+                            er.center().x,
+                            er.top() + (er.height() - (er.height() * 0.24).clamp(6.0, 22.0)) * 0.5,
+                        ),
+                        _ => er.center(),
+                    };
+                    el_painter.text(
+                        text_center,
+                        egui::Align2::CENTER_CENTER,
+                        &el.text,
+                        egui::FontId::proportional((el.font_size * xf.scale).max(7.5)),
+                        to_egui_color(el.text_color).linear_multiply(alpha),
+                    );
+                }
+            }
+
+            let rot_deg = self.deck.slides[slide_idx].element_rotation(el.id);
+            if rot_deg.abs() > 0.01 {
                 el_painter.text(
-                    text_center,
-                    egui::Align2::CENTER_CENTER,
-                    &el.text,
-                    egui::FontId::proportional((el.font_size * xf.scale).max(7.5)),
-                    to_egui_color(el.text_color),
+                    egui::pos2(er.right() - 4.0, er.top() + 4.0),
+                    egui::Align2::RIGHT_TOP,
+                    format!("{rot_deg:.0}°"),
+                    egui::FontId::proportional((9.5 * xf.scale).max(8.0)),
+                    to_egui_color(accent).linear_multiply(alpha),
                 );
             }
 
@@ -1891,6 +2070,23 @@ impl eframe::App for DeckApp {
             return;
         }
 
+        // Advance animation preview ONLY while actively playing (0% idle CPU when stopped).
+        if self.anim_preview.playing {
+            let now = Instant::now();
+            let dt_ms = self
+                .last_anim_tick
+                .map(|prev| now.duration_since(prev).as_millis().min(100) as u32)
+                .unwrap_or(0);
+            if self.anim_preview.advance(dt_ms) {
+                self.last_anim_tick = Some(now);
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else {
+                self.last_anim_tick = None;
+            }
+        } else {
+            self.last_anim_tick = None;
+        }
+
         let cmds = [
             ("New Deck", ""),
             ("Start Presentation", "F5"),
@@ -2028,6 +2224,9 @@ impl eframe::App for DeckApp {
                     let idx = s.elements.len() - 1;
                     self.select_single(idx);
                     self.status = "Added shape".into();
+                }
+                if ui.button("Insert Image...").clicked() {
+                    self.insert_image(&ctx);
                 }
                 if ui.button("Paste Interop").clicked() {
                     self.paste_interop();
@@ -2200,6 +2399,8 @@ impl eframe::App for DeckApp {
                         {
                             self.deck.active_slide = i;
                             self.clear_selection();
+                            self.anim_preview.reset();
+                            self.last_anim_tick = None;
                         }
                     }
                 });
@@ -2315,6 +2516,43 @@ impl eframe::App for DeckApp {
                         self.active_master.name,
                         self.deck.slides.len()
                     );
+                }
+                ui.separator();
+                let preview_label = if self.anim_preview.playing {
+                    "■ Stop"
+                } else {
+                    "▶ Play"
+                };
+                if ui.small_button(preview_label).clicked() {
+                    if self.anim_preview.playing {
+                        self.anim_preview.stop();
+                        self.last_anim_tick = None;
+                        self.status = "Animation preview stopped".into();
+                    } else {
+                        let slide = &self.deck.slides[self.deck.active_slide];
+                        self.anim_preview.start(slide);
+                        if self.anim_preview.playing {
+                            self.last_anim_tick = Some(Instant::now());
+                            ctx.request_repaint_after(Duration::from_millis(16));
+                            self.status = format!(
+                                "Playing slide animation preview ({} ms)",
+                                self.anim_preview.total_duration_ms
+                            );
+                        } else {
+                            self.last_anim_tick = None;
+                            self.status = "No animations on this slide to preview".into();
+                        }
+                    }
+                }
+                if ui.small_button("Reset").clicked() {
+                    self.anim_preview.reset();
+                    self.last_anim_tick = None;
+                }
+                if self.anim_preview.playing || self.anim_preview.elapsed_ms > 0 {
+                    ui.monospace(format!(
+                        "{}/{}ms",
+                        self.anim_preview.elapsed_ms, self.anim_preview.total_duration_ms
+                    ));
                 }
                 ui.weak("960×540 canvas");
             });
