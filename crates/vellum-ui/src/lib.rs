@@ -1059,7 +1059,12 @@ mod tests {
             assert_eq!(from_egui_color(to_egui_color(c)), c);
         }
         let translucent = ColorRgba::rgba(80, 120, 200, 128);
-        assert_eq!(from_egui_color(to_egui_color(translucent)), translucent);
+        let rt = from_egui_color(to_egui_color(translucent));
+        // egui::Color32 stores premultiplied 8-bit RGB, so unmultiplying can differ by <= 1 LSB.
+        assert_eq!(rt.a, translucent.a);
+        assert!(rt.r.abs_diff(translucent.r) <= 1);
+        assert!(rt.g.abs_diff(translucent.g) <= 1);
+        assert!(rt.b.abs_diff(translucent.b) <= 1);
     }
 
     #[test]
