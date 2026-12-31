@@ -269,13 +269,6 @@ impl Table {
             out.push_str(&line);
             out.push('\n');
         }
-        for view in self.views.values() {
-            out.push_str(&format!(
-                "CREATE VIEW {} AS {};\n",
-                quote_ident(&view.name),
-                view.sql
-            ));
-        }
         out
     }
 
@@ -1589,7 +1582,6 @@ impl Database {
             let (join_tbl_name, join_alias, rest_after_tbl) = parse_table_and_alias(after_join);
             let owned_jt: Option<Table>;
             let jt: &Table = if let Some(t) = self.get_table(&join_tbl_name) {
-                owned_jt = None;
                 t
             } else if let Some(v) = self.get_view(&join_tbl_name) {
                 let v_select = strip_leading_kw(&v.sql, "SELECT").ok_or_else(|| {
