@@ -15,6 +15,8 @@ use vellum_ui::{
     pick_open_file, pick_save_file, run_vellum_app,
 };
 
+mod note_ops;
+
 const ATTACHMENT_EXTENSIONS: &[&str] = &[
     "pdf", "txt", "md", "png", "jpg", "jpeg", "csv", "vwrt", "vgrd", "vdck", "vdb",
 ];
@@ -608,6 +610,60 @@ impl NoteApp {
         }
     }
 
+    fn export_active_html(&mut self) {
+        let Some(page) = self
+            .nb
+            .sections
+            .get(self.sel_sec)
+            .and_then(|s| s.pages.get(self.sel_page))
+        else {
+            self.set_err("No active page to export");
+            return;
+        };
+        let default_name = format!(
+            "{}.html",
+            note_ops::sanitize_attachment_filename(&page.title)
+        );
+        let html = note_ops::export_note_html(&page.title, &page.body, &page.tags, None);
+        let Some(p) = pick_save_file("HTML", &["html"], &default_name) else {
+            return;
+        };
+        match std::fs::write(&p, html) {
+            Ok(()) => self.set_ok(format!("Exported HTML to {}", p.display())),
+            Err(e) => self.set_err(format!("HTML export failed: {e}")),
+        }
+    }
+
+    fn export_active_pdf(&mut self) {
+        let Some(page) = self
+            .nb
+            .sections
+            .get(self.sel_sec)
+            .and_then(|s| s.pages.get(self.sel_page))
+        else {
+            self.set_err("No active page to export");
+            return;
+        };
+        let default_name = format!(
+            "{}.pdf",
+            note_ops::sanitize_attachment_filename(&page.title)
+        );
+        let bytes = match note_ops::export_note_pdf_bytes(&page.title, &page.body, &page.tags) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_err(format!("PDF export failed: {e}"));
+                return;
+            }
+        };
+        let Some(p) = pick_save_file("PDF", &["pdf"], &default_name) else {
+            return;
+        };
+        match std::fs::write(&p, bytes) {
+            Ok(()) => self.set_ok(format!("Exported PDF to {}", p.display())),
+            Err(e) => self.set_err(format!("PDF export failed: {e}")),
+        }
+    }
+
     fn undo(&mut self) {
         let current = self.nb.clone();
         if let Some(prev) = self.history.undo(current) {
@@ -683,6 +739,8 @@ impl eframe::App for NoteApp {
             ("Redo", "Ctrl+Y"),
             ("Attach Local File Reference", ""),
             ("Export Active Page as Markdown (.md)", ""),
+            ("Export Active Page as HTML (.html)", ""),
+            ("Export Active Page as PDF (.pdf)", ""),
         ];
         if let Some(i) =
             draw_command_palette(&ctx, &mut self.palette_open, &mut self.palette_query, &cmds)
@@ -700,6 +758,8 @@ impl eframe::App for NoteApp {
                 9 => self.redo(),
                 10 => self.attach_file(),
                 11 => self.export_active_markdown(),
+                12 => self.export_active_html(),
+                13 => self.export_active_pdf(),
                 _ => {}
             }
         }
@@ -729,6 +789,14 @@ impl eframe::App for NoteApp {
                     ui.separator();
                     if ui.button("Export Active Page as Markdown...").clicked() {
                         self.export_active_markdown();
+                        ui.close();
+                    }
+                    if ui.button("Export Active Page as HTML...").clicked() {
+                        self.export_active_html();
+                        ui.close();
+                    }
+                    if ui.button("Export Active Page as PDF...").clicked() {
+                        self.export_active_pdf();
                         ui.close();
                     }
                 });

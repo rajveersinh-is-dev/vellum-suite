@@ -20,6 +20,8 @@ use vellum_ui::{
     pick_open_file, pick_save_file, run_vellum_app, to_egui_color,
 };
 
+mod write_ops;
+
 const FONT_FAMILIES: &[&str] = &["Helvetica", "Times Roman", "Courier"];
 
 enum TableAction {
@@ -418,7 +420,8 @@ impl WriteApp {
         let default = format!("{}.{}", self.doc.title.replace(' ', "_"), ext);
         if let Some(p) = pick_save_file(&ext.to_uppercase(), &[ext], &default) {
             let res = match ext {
-                "pdf" => self.doc.to_pdf().save(&p),
+                "pdf" => self.doc.to_pdf_compressed().save(&p),
+                "html" => std::fs::write(&p, self.doc.export_html()).map_err(Into::into),
                 "docx" => self
                     .doc
                     .export_docx_bytes()
@@ -671,6 +674,10 @@ impl eframe::App for WriteApp {
                         self.export_format("pdf");
                         ui.close();
                     }
+                    if ui.button("Export HTML...").clicked() {
+                        self.export_format("html");
+                        ui.close();
+                    }
                     if ui.button("Export DOCX...").clicked() {
                         self.export_format("docx");
                         ui.close();
@@ -894,7 +901,27 @@ impl eframe::App for WriteApp {
                         .selectable_value(&mut align, TextAlign::Justify, "J")
                         .changed();
 
-                    if fmt_changed {
+                    let mut preset_applied: Option<write_ops::StylePreset> = None;
+                    egui::ComboBox::from_id_salt("para_preset")
+                        .selected_text("Styles")
+                        .width(74.0)
+                        .show_ui(ui, |ui| {
+                            for preset in write_ops::StylePreset::all() {
+                                if ui.button(preset.label()).clicked() {
+                                    preset_applied = Some(*preset);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    if let Some(preset) = preset_applied {
+                        self.snapshot();
+                        if let Some(DocBlock::Paragraph(p)) =
+                            self.doc.blocks.get_mut(self.selected_block)
+                        {
+                            preset.apply(p);
+                            self.status = format!("Applied style '{}'", preset.label());
+                        }
+                    } else if fmt_changed {
                         self.snapshot();
                         if let Some(DocBlock::Paragraph(p)) =
                             self.doc.blocks.get_mut(self.selected_block)
@@ -1219,6 +1246,49 @@ impl eframe::App for WriteApp {
                             self.snapshot();
                             self.doc.revisions.retain(|r| r.id != rid);
                         }
+
+                        ui.separator();
+                        ui.strong("Bookmarks");
+                        if ui
+                            .small_button(format!("+ Bookmark #{}", self.selected_block + 1))
+                            .clicked()
+                        {
+                            self.snapshot();
+                            let name = format!("block_{}", self.selected_block + 1);
+                            self.doc.add_bookmark(name, self.selected_block);
+                            self.status =
+                                format!("Bookmarked block #{}", self.selected_block + 1);
+                        }
+                        let bm_names: Vec<(String, usize)> = self
+                            .doc
+                            .bookmarks
+                            .iter()
+                            .map(|b| (b.name.clone(), b.block_index))
+                            .collect();
+                        let mut del_bm: Option<String> = None;
+                        for (name, bi) in bm_names {
+                            let page_label = self
+                                .doc
+                                .resolve_cross_ref(&name)
+                                .map(|xr| format!("p.{}", xr.estimated_page))
+                                .unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .link(format!("{name} ({page_label})"))
+                                    .clicked()
+                                {
+                                    self.selected_block =
+                                        clamp_selected_block(bi, self.doc.blocks.len());
+                                }
+                                if ui.small_button("×").clicked() {
+                                    del_bm = Some(name);
+                                }
+                            });
+                        }
+                        if let Some(name) = del_bm {
+                            self.snapshot();
+                            self.doc.remove_bookmark(&name);
+                        }
                     }
                     5 => {
                         ui.heading("Page Layout");
@@ -1335,6 +1405,20 @@ impl eframe::App for WriteApp {
                             for (i, n) in self.doc.footnotes.iter_mut().enumerate() {
                                 n.number = i + 1;
                             }
+                        }
+
+                        ui.separator();
+                        ui.strong("Print Preview (Pages)");
+                        let preview_pages = write_ops::estimate_doc_pages(&self.doc);
+                        for pg in preview_pages {
+                            let tag = if pg.forced_break { " [break]" } else { "" };
+                            ui.small(format!(
+                                "Page {}: blocks {}–{} ({:.0} pt used){tag}",
+                                pg.page_number,
+                                pg.start_block + 1,
+                                pg.end_block_exclusive.max(pg.start_block + 1),
+                                pg.used_height_pt
+                            ));
                         }
                     }
                     _ => {

@@ -5,6 +5,9 @@
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+#[allow(dead_code)]
+mod press_ops;
 use vellum_core::{ColorRgba, HistoryStack, PageSize, SuitePreferences};
 use vellum_pdf::{PdfDocument, PdfFont, PdfPage, estimate_text_width};
 use vellum_storage::{atomic_write_json, read_json};

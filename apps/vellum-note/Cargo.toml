@@ -8,6 +8,7 @@ description = "Vellum Note: ultra-lightweight offline notebooks and notes app (O
 [dependencies]
 vellum-core.workspace = true
 vellum-storage.workspace = true
+vellum-pdf.workspace = true
 vellum-ui.workspace = true
 serde.workspace = true
 eframe.workspace = true

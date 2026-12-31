@@ -450,7 +450,7 @@ fn index_acceleration_explain_and_cache_invalidation() {
     // Serde backwards-compatibility: JSON without `views` field still deserializes
     let mut val = serde_json::to_value(&db).unwrap();
     val.as_object_mut().unwrap().remove("views");
-    let restored: Database = serde_json::from_value(val).unwrap();
+    let mut restored: Database = serde_json::from_value(val).unwrap();
     assert!(restored.views.is_empty());
     assert_eq!(
         restored

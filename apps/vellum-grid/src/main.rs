@@ -4,6 +4,8 @@
 //! summary, conditional formatting, validation rules, XLSX/ODS/CSV/PDF export,
 //! and cross-app interop publishing.
 
+mod grid_ops;
+
 use eframe::egui;
 use std::path::PathBuf;
 use vellum_core::{
@@ -345,7 +347,9 @@ impl GridApp {
                 let c = self.col_offset + j;
                 let cell_opt = sheet.cells.get(&(r, c));
                 let (display, is_error, bold, italic, align, mut bg_color) =
-                    if let Some(cell) = cell_opt {
+                    if grid_ops::is_covered_by_merge(sheet, r, c) {
+                        (String::new(), false, false, false, CellAlign::Left, None)
+                    } else if let Some(cell) = cell_opt {
                         let err = matches!(cell.value, CellValue::Error(_));
                         let mut bg = cell.format.bg_color;
                         for rule in &sheet.conditional_rules {
@@ -813,6 +817,49 @@ impl eframe::App for GridApp {
                     self.sync_formula_bar();
                     self.status = format!("Sorted column {} descending", col_to_a1(self.sel_col));
                 }
+                ui.menu_button("Rows/Cols", |ui| {
+                    if ui.button("Insert Row Above").clicked() {
+                        self.history.push(self.wb.clone());
+                        let si = self.wb.active_sheet;
+                        self.wb.insert_row(si, self.sel_row);
+                        self.dirty = true;
+                        self.invalidate_cache();
+                        self.sync_formula_bar();
+                        self.status = format!("Inserted row at {}", self.sel_row + 1);
+                        ui.close();
+                    }
+                    if ui.button("Delete Row").clicked() {
+                        self.history.push(self.wb.clone());
+                        let si = self.wb.active_sheet;
+                        self.wb.delete_row(si, self.sel_row);
+                        self.dirty = true;
+                        self.invalidate_cache();
+                        self.sync_formula_bar();
+                        self.status = format!("Deleted row {}", self.sel_row + 1);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Insert Column Left").clicked() {
+                        self.history.push(self.wb.clone());
+                        let si = self.wb.active_sheet;
+                        self.wb.insert_col(si, self.sel_col);
+                        self.dirty = true;
+                        self.invalidate_cache();
+                        self.sync_formula_bar();
+                        self.status = format!("Inserted column at {}", col_to_a1(self.sel_col));
+                        ui.close();
+                    }
+                    if ui.button("Delete Column").clicked() {
+                        self.history.push(self.wb.clone());
+                        let si = self.wb.active_sheet;
+                        self.wb.delete_col(si, self.sel_col);
+                        self.dirty = true;
+                        self.invalidate_cache();
+                        self.sync_formula_bar();
+                        self.status = format!("Deleted column {}", col_to_a1(self.sel_col));
+                        ui.close();
+                    }
+                });
                 ui.separator();
 
                 let cur_fmt = self.wb.sheets[self.wb.active_sheet]

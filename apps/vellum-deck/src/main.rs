@@ -7,6 +7,9 @@
 use eframe::egui;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+#[allow(dead_code)]
+mod deck_ops;
 use vellum_core::{
     ColorRgba, HistoryStack, SuitePreferences,
     interchange::{InterchangeEnvelope, VellumPayload},

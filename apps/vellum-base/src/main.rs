@@ -4,6 +4,8 @@
 //! browser, parameterized queries, undo/redo, cross-app clipboard, and
 //! paginated PDF reports.
 
+mod base_ops;
+
 use eframe::egui;
 use std::path::PathBuf;
 use vellum_core::interchange::{InterchangeEnvelope, TablePayload, VellumPayload};
@@ -1469,7 +1471,13 @@ impl eframe::App for BaseApp {
             }
             _ => {
                 ui.heading("Foreign Key Relationships");
-                if self.db.relationships.is_empty() {
+                let layout = base_ops::ErDiagramLayout::from_database(&self.db, 3);
+                ui.small(format!(
+                    "Schema layout: {} table(s), {} inferred relationship edge(s)",
+                    layout.nodes.len(),
+                    layout.edges.len()
+                ));
+                if layout.edges.is_empty() {
                     ui.weak("No foreign key relationships defined.");
                 } else {
                     egui::Grid::new("base_rel_grid")
@@ -1478,9 +1486,9 @@ impl eframe::App for BaseApp {
                             ui.strong("From");
                             ui.strong("Target");
                             ui.end_row();
-                            for rel in &self.db.relationships {
-                                ui.label(format!("{}.{}", rel.from_table, rel.from_column));
-                                ui.label(format!("->  {}.{}", rel.to_table, rel.to_column));
+                            for edge in &layout.edges {
+                                ui.label(format!("{}.{}", edge.from_table, edge.from_column));
+                                ui.label(format!("->  {}.{}", edge.to_table, edge.to_column));
                                 ui.end_row();
                             }
                         });
