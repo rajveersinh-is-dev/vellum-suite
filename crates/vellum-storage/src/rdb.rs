@@ -2386,7 +2386,19 @@ fn find_col_idx(table: &Table, qmap: &[String], raw_lower: &str) -> Option<usize
     if let Some(p) = qmap.iter().position(|q| q == &clean) {
         return Some(p);
     }
-    table.column_index(&clean)
+    if let Some(pos) = table.column_index(&clean) {
+        return Some(pos);
+    }
+    let norm = raw_lower
+        .trim()
+        .split('.')
+        .map(|part| unquote_ident(part).to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(".");
+    if let Some(p) = qmap.iter().position(|q| q == &norm) {
+        return Some(p);
+    }
+    table.column_index(&norm)
 }
 
 fn unquote_ident(raw: &str) -> String {
