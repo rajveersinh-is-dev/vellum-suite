@@ -93,7 +93,7 @@ fn atomic_copy(src: &Path, dst: &Path) -> Result<()> {
     let tmp_path = unique_temp_path(dst, "vtmp");
     let copy_res = (|| -> std::io::Result<()> {
         fs::copy(src, &tmp_path)?;
-        let f = File::open(&tmp_path)?;
+        let f = fs::OpenOptions::new().write(true).open(&tmp_path)?;
         f.sync_all()?;
         Ok(())
     })();
@@ -198,7 +198,7 @@ pub fn rotate_backup(path: &Path, max_backups: usize) -> Result<Option<PathBuf>>
         let src = PathBuf::from(format!("{base}.bak{i}"));
         let dst = PathBuf::from(format!("{base}.bak{}", i + 1));
         if src.exists() {
-            fs::rename(&src, &dst)?;
+            replace_file_atomic(&src, &dst)?;
         }
     }
     let first = PathBuf::from(format!("{base}.bak1"));

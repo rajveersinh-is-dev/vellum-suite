@@ -1783,6 +1783,9 @@ fn parse_sql_value(raw: &str, col_type: &ColumnType) -> Value {
     }
     if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
         let inner = trimmed[1..trimmed.len() - 1].replace("''", "'");
+        if matches!(col_type, ColumnType::Text | ColumnType::Date) {
+            return Value::Text(inner);
+        }
         return Value::parse_for_type(&inner, col_type);
     }
     Value::parse_for_type(trimmed, col_type)

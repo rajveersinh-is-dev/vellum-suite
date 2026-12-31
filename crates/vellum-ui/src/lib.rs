@@ -28,7 +28,8 @@ pub fn to_egui_color(c: ColorRgba) -> egui::Color32 {
 }
 
 pub fn from_egui_color(c: egui::Color32) -> ColorRgba {
-    ColorRgba::rgba(c.r(), c.g(), c.b(), c.a())
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    ColorRgba::rgba(r, g, b, a)
 }
 
 fn srgb_to_linear(channel: u8) -> f32 {

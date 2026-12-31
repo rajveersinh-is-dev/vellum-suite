@@ -1669,7 +1669,7 @@ mod tests {
         );
         assert!(p.commands.contains(" h f\n"));
         assert!(p.commands.contains("1.000 1.000 1.000 RG 0.80 w"));
-        assert!(p.commands.contains("%) Tj"));
+        assert!(p.commands.contains("%\\)) Tj"));
         assert!(p.commands.contains("more) Tj"));
 
         let mut bar = PdfPage::new(612.0, 792.0);
