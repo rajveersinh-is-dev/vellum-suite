@@ -33,15 +33,32 @@ jobs:
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
       - name: Build release binaries
         run: cargo build --release --workspace --bins --target ${{ matrix.target }}
-      - name: Package artifacts
+      - name: Package artifacts (Linux tar.gz + .deb)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          mkdir -p dist
+          mkdir -p dist out
           for app in vellum-write vellum-grid vellum-deck vellum-base vellum-note vellum-press vellum-flow vellum-plan vellum-mail vellum-form; do
-            cp "target/${{ matrix.target }}/release/${app}${{ matrix.ext }}" dist/
+            cp "target/${{ matrix.target }}/release/${app}" dist/
           done
-          cd dist
-          tar -czf "../vellum-suite-${{ matrix.target }}.tar.gz" .
+          (cd dist && tar -czf "../out/vellum-suite-${{ matrix.target }}.tar.gz" .)
+          chmod +x packaging/linux/build-deb.sh
+          VERSION="${GITHUB_REF_NAME#v}"
+          ./packaging/linux/build-deb.sh "$VERSION" amd64 "target/${{ matrix.target }}/release" out
+          ls -lh out/
+      - name: Package artifacts (Windows tar.gz + zip with installer)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, out | Out-Null
+          $apps = @("vellum-write","vellum-grid","vellum-deck","vellum-base","vellum-note","vellum-press","vellum-flow","vellum-plan","vellum-mail","vellum-form")
+          foreach ($app in $apps) {
+            Copy-Item "target\${{ matrix.target }}\release\$app.exe" dist\
+          }
+          Copy-Item packaging\windows\install.ps1 dist\
+          tar -czf "out/vellum-suite-${{ matrix.target }}.tar.gz" -C dist .
+          Compress-Archive -Path "dist\*" -DestinationPath "out\vellum-suite-${{ matrix.target }}.zip" -Force
+          Get-ChildItem out\ | Format-Table Name, Length -AutoSize
       - uses: softprops/action-gh-release@v2
         with:
-          files: vellum-suite-${{ matrix.target }}.tar.gz
+          files: out/*

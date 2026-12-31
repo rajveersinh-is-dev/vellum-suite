@@ -1368,15 +1368,19 @@ impl eframe::App for WriteApp {
                             }
                             if ui.button("Apply Merge").clicked() {
                                 self.flush_active_edit_revision();
-                                let pairs: Vec<(&str, &str)> = self
+                                let pairs: Vec<(String, String)> = self
                                     .merge_fields
                                     .iter()
                                     .filter(|(k, _)| !k.trim().is_empty())
-                                    .map(|(k, v)| (k.trim(), v.as_str()))
+                                    .map(|(k, v)| (k.trim().to_string(), v.clone()))
                                     .collect();
                                 if !pairs.is_empty() {
                                     self.snapshot();
-                                    let m = self.doc.mail_merge(&pairs);
+                                    let pair_refs: Vec<(&str, &str)> = pairs
+                                        .iter()
+                                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                                        .collect();
+                                    let m = self.doc.mail_merge(&pair_refs);
                                     self.doc = m;
                                     self.mark_cache_dirty();
                                     self.status =

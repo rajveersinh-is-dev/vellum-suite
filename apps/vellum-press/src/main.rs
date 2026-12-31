@@ -2085,8 +2085,8 @@ impl eframe::App for PressApp {
                     if let Some(page) = self.pub_.pages.get_mut(self.active_page)
                         && let Some(f) = page.get_mut(i)
                     {
-                        f.x = snap_pt((f.x + delta.x / zoom).max(0.0), snap_grid).max(0.0);
-                        f.y = snap_pt((f.y + delta.y / zoom).max(0.0), snap_grid).max(0.0);
+                        f.x = snap_pt((f.x + delta.x / zoom).max(0.0), self.snap_grid).max(0.0);
+                        f.y = snap_pt((f.y + delta.y / zoom).max(0.0), self.snap_grid).max(0.0);
                     }
                     self.sel_frame = Some(i);
                     self.dirty = true;
@@ -2101,9 +2101,9 @@ impl eframe::App for PressApp {
                     if let Some(page) = self.pub_.pages.get_mut(self.active_page)
                         && let Some(f) = page.get_mut(i)
                     {
-                        f.w = snap_pt((f.w + delta.x / zoom).max(MIN_FRAME_W), snap_grid)
+                        f.w = snap_pt((f.w + delta.x / zoom).max(MIN_FRAME_W), self.snap_grid)
                             .max(MIN_FRAME_W);
-                        f.h = snap_pt((f.h + delta.y / zoom).max(MIN_FRAME_H), snap_grid)
+                        f.h = snap_pt((f.h + delta.y / zoom).max(MIN_FRAME_H), self.snap_grid)
                             .max(MIN_FRAME_H);
                     }
                     self.dirty = true;
