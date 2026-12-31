@@ -242,4 +242,62 @@ mod tests {
         assert!(reg.unregister("local.custom.tool"));
         assert!(reg.get("local.custom.tool").is_none());
     }
+
+    #[test]
+    fn wildcard_apps_updates_and_missing_ids() {
+        let mut reg = ExtensionRegistry::with_builtins();
+        assert!(!reg.unregister("does.not.exist"));
+        assert!(!reg.set_enabled("does.not.exist", false));
+        assert!(!reg.has_permission("does.not.exist", ExtensionPermission::ReadDocument));
+        assert!(!reg.has_permission("vellum.viz.charts", ExtensionPermission::ExportFile));
+
+        for ext in reg.all() {
+            assert!(ext.builtin);
+            assert!(!ext.id.is_empty());
+            assert!(!ext.name.is_empty());
+            assert!(!ext.version.is_empty());
+            assert!(!ext.description.is_empty());
+            assert!(!ext.permissions.is_empty());
+        }
+
+        let global_ext = ExtensionManifest {
+            id: "local.global.helper".into(),
+            name: "Global Helper".into(),
+            version: "0.1.0".into(),
+            description: "Applies to all apps".into(),
+            kind: ExtensionKind::TemplatePack,
+            target_apps: vec![],
+            permissions: vec![ExtensionPermission::ReadDocument],
+            builtin: false,
+            enabled: true,
+        };
+        assert!(reg.register_checked(global_ext));
+        assert!(
+            reg.for_app("mail")
+                .iter()
+                .any(|e| e.id == "local.global.helper")
+        );
+
+        let updated = ExtensionManifest {
+            id: "local.global.helper".into(),
+            name: "Global Helper v2".into(),
+            version: "0.2.0".into(),
+            description: "Updated".into(),
+            kind: ExtensionKind::TemplatePack,
+            target_apps: vec!["mail".into()],
+            permissions: vec![ExtensionPermission::ReadDocument],
+            builtin: false,
+            enabled: true,
+        };
+        assert!(reg.register_checked(updated));
+        assert_eq!(
+            reg.get("local.global.helper").unwrap().name,
+            "Global Helper v2"
+        );
+        assert!(
+            reg.for_app("form")
+                .iter()
+                .all(|e| e.id != "local.global.helper")
+        );
+    }
 }

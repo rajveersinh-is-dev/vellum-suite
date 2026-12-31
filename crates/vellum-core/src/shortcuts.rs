@@ -161,4 +161,51 @@ mod tests {
         ];
         assert_eq!(find_shortcut_conflicts(&defs), vec![("Ctrl+S", "a", "b")]);
     }
+
+    #[test]
+    fn conflicts_trim_whitespace_and_handle_triples() {
+        assert!(find_shortcut_conflicts(&[]).is_empty());
+        let defs = [
+            ShortcutDef {
+                id: "first",
+                combo: "  Ctrl+K ",
+                label: "First",
+            },
+            ShortcutDef {
+                id: "second",
+                combo: "ctrl+k",
+                label: "Second",
+            },
+            ShortcutDef {
+                id: "third",
+                combo: "CTRL+K",
+                label: "Third",
+            },
+        ];
+        assert_eq!(
+            find_shortcut_conflicts(&defs),
+            vec![
+                ("  Ctrl+K ", "first", "second"),
+                ("  Ctrl+K ", "first", "third"),
+            ]
+        );
+    }
+
+    #[test]
+    fn global_shortcuts_metadata_and_ui_density() {
+        let mut ids = std::collections::BTreeSet::new();
+        for def in GLOBAL_SHORTCUTS {
+            assert!(!def.id.is_empty());
+            assert!(!def.combo.is_empty());
+            assert!(!def.label.is_empty());
+            assert!(ids.insert(def.id), "duplicate shortcut id: {}", def.id);
+        }
+
+        assert_eq!(UiDensity::default(), UiDensity::Comfortable);
+        assert!(UiDensity::Compact.spacing_factor() < UiDensity::Comfortable.spacing_factor());
+        assert!(UiDensity::Comfortable.spacing_factor() < UiDensity::Spacious.spacing_factor());
+        assert_eq!(UiDensity::Compact.label(), "Compact");
+        assert_eq!(UiDensity::Comfortable.label(), "Comfortable");
+        assert_eq!(UiDensity::Spacious.label(), "Spacious");
+    }
 }

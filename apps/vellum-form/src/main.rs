@@ -3,6 +3,8 @@
 //! Bar/Pie/HBar analytics, formula-safe CSV export, PDF summary report export,
 //! undo/redo, Command Palette, and Vellum interop publishing.
 
+mod form_ops;
+
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};

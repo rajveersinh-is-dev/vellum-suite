@@ -4,6 +4,8 @@
 //! Note: External SMTP/IMAP delivery requires network connectivity; all drafts,
 //! queues, archives, calendar events, contacts, and tasks work 100% offline.
 
+mod mail_ops;
+
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

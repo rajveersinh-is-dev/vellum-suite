@@ -5,6 +5,9 @@
 //! Palette, and PDF export.
 
 use eframe::egui;
+
+#[allow(dead_code)]
+mod plan_ops;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;

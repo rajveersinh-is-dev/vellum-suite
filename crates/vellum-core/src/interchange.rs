@@ -261,4 +261,94 @@ mod tests {
         assert_eq!(back.source_app, "grid");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn interchange_all_payload_variants_roundtrip() {
+        for kind in [
+            ChartKind::Bar,
+            ChartKind::HorizontalBar,
+            ChartKind::Line,
+            ChartKind::Pie,
+        ] {
+            assert!(!kind.label().is_empty());
+        }
+
+        let payloads = vec![
+            VellumPayload::DiagramSvg {
+                title: "Flow".into(),
+                svg: "<svg></svg>".into(),
+            },
+            VellumPayload::DocumentSnippet {
+                title: "Intro".into(),
+                markdown: "# Heading\nBody".into(),
+            },
+            VellumPayload::Contacts(vec![SharedContact {
+                name: "Ada".into(),
+                email: "ada@local".into(),
+                phone: "555-0100".into(),
+                org: "Vellum".into(),
+            }]),
+            VellumPayload::Events(vec![SharedEvent {
+                date: "2026-01-15".into(),
+                time: "09:00".into(),
+                title: "Review".into(),
+                source_app: "plan".into(),
+            }]),
+        ];
+
+        for payload in payloads {
+            let env = InterchangeEnvelope::new("note", payload.clone());
+            env.validate().unwrap();
+            let compact = env.to_json().unwrap();
+            assert!(!compact.contains('\n'));
+            let back = InterchangeEnvelope::from_json(&compact).unwrap();
+            assert_eq!(back.payload, payload);
+        }
+    }
+
+    #[test]
+    fn interchange_rejects_infinite_chart_and_oversized_file() {
+        for bad_val in [f64::INFINITY, f64::NEG_INFINITY] {
+            let env = InterchangeEnvelope::new(
+                "grid",
+                VellumPayload::Chart(ChartSpec {
+                    title: "Inf".into(),
+                    kind: ChartKind::Bar,
+                    series: vec![("A".into(), bad_val)],
+                    accent: ColorRgba::BLACK,
+                }),
+            );
+            assert!(matches!(env.validate(), Err(VellumError::Validation(_))));
+        }
+
+        let headerless = InterchangeEnvelope::new(
+            "base",
+            VellumPayload::Table(TablePayload {
+                title: "Headerless".into(),
+                headers: vec![],
+                rows: vec![vec!["a".into()], vec!["b".into(), "c".into()]],
+            }),
+        );
+        assert!(headerless.validate().is_ok());
+
+        let dir = std::env::temp_dir().join(format!("vellum_interop_big_{}", crate::next_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert!(matches!(
+            InterchangeEnvelope::load_from_path(&missing),
+            Err(VellumError::NotFound(_))
+        ));
+
+        let big = dir.join("big.json");
+        let file = File::create(&big).unwrap();
+        file.set_len((MAX_INTERCHANGE_BYTES as u64) + 1).unwrap();
+        drop(file);
+        assert!(matches!(
+            InterchangeEnvelope::load_from_path(&big),
+            Err(VellumError::Security(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -407,7 +407,7 @@ pub fn render_report_pdf(db: &Database, report: &SavedReportDef) -> Result<Vec<u
         })
         .collect();
 
-    let (page_w, page_h) = if report.landscape {
+    let (page_w, page_h): (f32, f32) = if report.landscape {
         (792.0, 612.0)
     } else {
         (612.0, 792.0)

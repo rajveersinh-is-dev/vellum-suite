@@ -3,7 +3,7 @@
 //! merged-cell helpers, auto-filter state, and viewport virtualization bounds.
 
 use std::collections::{BTreeMap, HashSet};
-use vellum_sheet::{Sheet, Workbook, col_to_a1, parse_a1};
+use vellum_sheet::{Workbook, Worksheet, col_to_a1, parse_a1};
 
 const WEEKDAYS_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const WEEKDAYS_LONG: [&str; 7] = [
@@ -103,7 +103,7 @@ impl SelectionRange {
 
 /// Copies a rectangular selection as tab-separated values, preserving raw formulas.
 #[allow(dead_code)]
-pub fn copy_range_tsv(sheet: &Sheet, range: SelectionRange) -> String {
+pub fn copy_range_tsv(sheet: &Worksheet, range: SelectionRange) -> String {
     let mut lines = Vec::with_capacity(range.rows());
     for r in range.r1..=range.r2 {
         let mut fields = Vec::with_capacity(range.cols());
@@ -503,13 +503,13 @@ pub fn auto_fill_series(
 }
 
 /// Returns the top-left anchor `(r1, c1)` of the merged range containing `(r, c)`, if any.
-pub fn merge_anchor(sheet: &Sheet, r: usize, c: usize) -> Option<(usize, usize)> {
+pub fn merge_anchor(sheet: &Worksheet, r: usize, c: usize) -> Option<(usize, usize)> {
     sheet.merged_range_at(r, c).map(|(r1, c1, _, _)| (r1, c1))
 }
 
 /// Returns `true` when `(r, c)` lies inside a merged range and is NOT its top-left anchor.
 /// Covered cells should suppress duplicate text rendering.
-pub fn is_covered_by_merge(sheet: &Sheet, r: usize, c: usize) -> bool {
+pub fn is_covered_by_merge(sheet: &Worksheet, r: usize, c: usize) -> bool {
     matches!(merge_anchor(sheet, r, c), Some((ar, ac)) if ar != r || ac != c)
 }
 
@@ -577,7 +577,7 @@ impl FilterState {
         !self.predicates.is_empty()
     }
 
-    pub fn matches_row(&self, sheet: &Sheet, row: usize) -> bool {
+    pub fn matches_row(&self, sheet: &Worksheet, row: usize) -> bool {
         for (&col, pred) in &self.predicates {
             let disp = sheet
                 .cells
@@ -592,7 +592,7 @@ impl FilterState {
     }
 
     /// Returns all data row indices in `(header_row + 1)..=max_row` matching all active predicates.
-    pub fn matching_rows(&self, sheet: &Sheet, max_row: usize) -> Vec<usize> {
+    pub fn matching_rows(&self, sheet: &Worksheet, max_row: usize) -> Vec<usize> {
         if max_row <= self.header_row {
             return Vec::new();
         }

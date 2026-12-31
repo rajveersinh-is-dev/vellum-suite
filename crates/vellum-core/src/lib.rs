@@ -4,6 +4,7 @@
 
 pub mod extension;
 pub mod interchange;
+pub mod local_ai;
 pub mod search;
 pub mod shortcuts;
 
@@ -982,6 +983,65 @@ mod tests {
         assert!(validate_archive_member_path("dir/lpt9").is_err());
         assert!(validate_archive_member_path("dir/bad.").is_err());
         assert!(validate_archive_member_path("dir/bad ").is_err());
+        assert!(validate_archive_member_path("word/../../evil.xml").is_err());
+        assert!(validate_archive_member_path("..\\evil.txt").is_err());
+        assert!(validate_archive_member_path("D:file.txt").is_err());
+        assert!(validate_archive_member_path("dir/aux.xml").is_err());
+        assert!(validate_archive_member_path("dir/CoM9.bin").is_err());
+        assert!(validate_archive_member_path("dir/lpt1.txt").is_err());
+        assert_eq!(
+            validate_archive_member_path("word\\document.xml").unwrap(),
+            PathBuf::from("word").join("document.xml")
+        );
+        assert!(MAX_ARCHIVE_ENTRY_BYTES > 0);
+        assert!(MAX_ARCHIVE_TOTAL_BYTES >= MAX_ARCHIVE_ENTRY_BYTES);
+        assert!(MAX_ARCHIVE_ENTRIES > 0);
+    }
+
+    #[test]
+    fn color_conversions_and_invalid_hex() {
+        assert_eq!(ColorRgba::WHITE.to_pdf_rgb(), (1.0, 1.0, 1.0));
+        assert_eq!(ColorRgba::BLACK.to_pdf_cmyk(), (0.0, 0.0, 0.0, 1.0));
+        assert_eq!(ColorRgba::WHITE.to_pdf_cmyk(), (0.0, 0.0, 0.0, 0.0));
+        let (c, m, y, k) = ColorRgba::rgb(255, 0, 0).to_pdf_cmyk();
+        assert_eq!((c, m, y, k), (0.0, 1.0, 1.0, 0.0));
+        assert_eq!(ColorRgba::from_hex("#12345"), None);
+        assert_eq!(ColorRgba::from_hex(""), None);
+    }
+
+    #[test]
+    fn history_eviction_and_clear_semantics() {
+        let mut h = HistoryStack::new(0);
+        h.push("a");
+        h.mark_saved();
+        assert!(!h.is_dirty_since_save());
+        // Capacity clamped to 1 evicts the saved entry.
+        h.push("b");
+        assert_eq!(h.undo_len(), 1);
+        assert!(h.is_dirty_since_save());
+        h.clear();
+        assert!(!h.can_undo());
+        assert!(!h.can_redo());
+        assert!(h.is_dirty_since_save());
+    }
+
+    #[test]
+    fn csv_edge_cases() {
+        assert!(csv_parse("").is_empty());
+        assert_eq!(
+            csv_parse("a,b\r\n\"x\ny\",\"\"\r\n"),
+            vec![vec!["a", "b"], vec!["x\ny", ""]]
+        );
+        assert_eq!(csv_escape_formula_safe("\tcmd"), "'\tcmd");
+        assert_eq!(csv_escape_formula_safe("\rcmd"), "\"'\rcmd\"");
+        assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
+    }
+
+    #[test]
+    fn find_matches_edge_cases() {
+        assert!(find_all_matches("abc", "", false).is_empty());
+        assert_eq!(find_all_matches("aaaa", "aa", true), vec![(0, 2), (2, 4)]);
+        assert_eq!(find_all_matches("café CAFÉ", "café", false).len(), 2);
     }
 
     #[test]

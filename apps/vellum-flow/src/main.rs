@@ -4,6 +4,9 @@
 //! pill labels, layered auto-layout, layers, UML/ER packs, SVG & PDF export.
 
 use eframe::egui;
+
+#[allow(dead_code)]
+mod flow_ops;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;

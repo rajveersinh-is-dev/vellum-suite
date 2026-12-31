@@ -332,4 +332,51 @@ mod tests {
         assert!(snip.ends_with('…'));
         assert_eq!(extract_snippet("   ", "keyword", 10), "");
     }
+
+    #[test]
+    fn search_edge_cases_and_clear() {
+        let mut idx = InvertedIndex::new();
+        idx.index_document(0, "Alpha", "shared term here");
+        idx.index_document(1, "Beta", "shared another term");
+        idx.index_document(2, "Gamma", "unrelated words");
+
+        assert!(idx.search("", 5).is_empty());
+        assert!(idx.search("   ", 5).is_empty());
+        assert!(idx.search("a", 5).is_empty());
+        assert_eq!(idx.search("shared", 1).len(), 1);
+        assert!(!idx.remove_document(999));
+
+        // Removing doc 0 must keep shared postings for doc 1 intact.
+        assert!(idx.remove_document(0));
+        let hits = idx.search("shared", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, 1);
+
+        // Deterministic tie-break by doc_id.
+        let mut tie = InvertedIndex::new();
+        tie.index_document(5, "Same", "token");
+        tie.index_document(2, "Same", "token");
+        let t_hits = tie.search("token", 5);
+        assert_eq!(t_hits[0].doc_id, 2);
+        assert_eq!(t_hits[1].doc_id, 5);
+
+        tie.clear();
+        assert_eq!(tie.doc_count(), 0);
+        assert_eq!(tie.term_count(), 0);
+        assert!(tie.search("token", 5).is_empty());
+    }
+
+    #[test]
+    fn levenshtein_and_snippet_edge_cases() {
+        assert_eq!(levenshtein("", ""), 0);
+        assert_eq!(levenshtein("", "abc"), 3);
+        assert_eq!(levenshtein("same", "same"), 0);
+        assert_eq!(levenshtein("café", "cafe"), 1);
+        assert_eq!(levenshtein_within("", "ab", 2), Some(2));
+        assert_eq!(levenshtein_within("café", "cafe", 1), Some(1));
+
+        let short = "hello world";
+        assert_eq!(extract_snippet(short, "missing", 20), "hello world");
+        assert_eq!(extract_snippet(short, "hello", 20), "hello world");
+    }
 }
