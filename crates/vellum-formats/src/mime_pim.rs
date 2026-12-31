@@ -130,7 +130,10 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
     // Take only the final path component across both POSIX and Windows separators.
     let basename = without_ctrl
         .rsplit(['/', '\\'])
-        .find(|seg| !seg.trim().is_empty())
+        .find(|seg| {
+            let t = seg.trim();
+            !t.is_empty() && t != "." && t != ".."
+        })
         .unwrap_or("");
     let cleaned: String = basename
         .chars()
@@ -139,6 +142,12 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
             other => other,
         })
         .collect();
+    // Collapse any embedded parent-dir token left over from malformed headers.
+    let cleaned = if let Some((_, tail)) = cleaned.rsplit_once("..") {
+        tail.trim_start_matches(['/', '\\', '.', ' ']).to_string()
+    } else {
+        cleaned
+    };
     let trimmed = cleaned.trim().trim_start_matches('.').trim();
     if trimmed.is_empty() || trimmed == ".." || trimmed == "." {
         return "attachment.bin".to_string();

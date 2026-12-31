@@ -817,6 +817,13 @@ struct PressApp {
     drag_snapshot_taken: bool,
     palette_open: bool,
     palette_query: String,
+    preflight_open: bool,
+    preflight_issues: Vec<press_ops::PreflightIssue>,
+    swatch_lib: press_ops::SwatchLibrary,
+    master_page: press_ops::MasterPage,
+    show_master: bool,
+    custom_guides: Vec<press_ops::Guide>,
+    snap_guides: bool,
     custom_w: f32,
     custom_h: f32,
     status: String,
@@ -840,11 +847,32 @@ impl PressApp {
             drag_snapshot_taken: false,
             palette_open: false,
             palette_query: String::new(),
+            preflight_open: false,
+            preflight_issues: Vec::new(),
+            swatch_lib: press_ops::SwatchLibrary::default_print_palette(),
+            master_page: press_ops::MasterPage::standard_letter("Standard"),
+            show_master: true,
+            custom_guides: vec![
+                press_ops::Guide::vertical(1, 36.0),
+                press_ops::Guide::vertical(2, 576.0),
+                press_ops::Guide::horizontal(3, 36.0),
+                press_ops::Guide::horizontal(4, 756.0),
+            ],
+            snap_guides: true,
             custom_w: 612.0,
             custom_h: 792.0,
             status: "Ready (offline) — Drag frames or bottom-right handle to resize".into(),
             prefs,
         }
+    }
+
+    fn run_preflight(&mut self) {
+        self.preflight_issues = press_ops::run_preflight_checks(&self.pub_);
+        let (errors, warnings, infos) = press_ops::preflight_summary(&self.preflight_issues);
+        self.preflight_open = true;
+        self.status = format!(
+            "Preflight complete: {errors} error(s), {warnings} warning(s), {infos} info(s)"
+        );
     }
 
     fn snapshot(&mut self) {
@@ -913,8 +941,17 @@ impl PressApp {
                 self.dirty = false;
                 self.current_path = Some(p.clone());
                 self.prefs.add_recent_file(&p);
-                let _ = self.prefs.save();
-                self.status = format!("Opened {} ({} page(s))", p.display(), self.pub_.pages.len());
+                let pref_warn = self
+                    .prefs
+                    .save()
+                    .err()
+                    .map(|e| format!(" (prefs save failed: {e})"))
+                    .unwrap_or_default();
+                self.status = format!(
+                    "Opened {} ({} page(s)){pref_warn}",
+                    p.display(),
+                    self.pub_.pages.len()
+                );
             }
             Err(e) => {
                 self.status = format!("Error opening '{}': {e}", p.display());
@@ -938,8 +975,13 @@ impl PressApp {
                 self.dirty = false;
                 self.current_path = Some(p.clone());
                 self.prefs.add_recent_file(&p);
-                let _ = self.prefs.save();
-                self.status = format!("Saved {}", p.display());
+                let pref_warn = self
+                    .prefs
+                    .save()
+                    .err()
+                    .map(|e| format!(" (prefs save failed: {e})"))
+                    .unwrap_or_default();
+                self.status = format!("Saved {}{pref_warn}", p.display());
             }
             Err(e) => {
                 self.status = format!("Error saving '{}': {e}", p.display());
@@ -1153,6 +1195,7 @@ impl PressApp {
             ("File: Save .vprs", "Ctrl+S"),
             ("File: Save As...", "Ctrl+Shift+S"),
             ("File: Export Print PDF...", "Ctrl+P"),
+            ("Tools: Run Preflight Report", ""),
             ("Edit: Undo", "Ctrl+Z"),
             ("Edit: Redo", "Ctrl+Y"),
             ("Frame: Add Text Frame", ""),
@@ -1184,28 +1227,29 @@ impl PressApp {
                 1 => self.save_file(false),
                 2 => self.save_file(true),
                 3 => self.export_pdf(),
-                4 => self.undo(),
-                5 => self.redo(),
-                6 => self.add_frame(FrameKind::Text),
-                7 => self.add_frame(FrameKind::Banner),
-                8 => self.add_frame(FrameKind::ImagePlaceholder),
-                9 => self.duplicate_selected_frame(),
-                10 => self.delete_selected_frame(),
-                11 => self.bring_front(),
-                12 => self.send_back(),
-                13 => {
+                4 => self.run_preflight(),
+                5 => self.undo(),
+                6 => self.redo(),
+                7 => self.add_frame(FrameKind::Text),
+                8 => self.add_frame(FrameKind::Banner),
+                9 => self.add_frame(FrameKind::ImagePlaceholder),
+                10 => self.duplicate_selected_frame(),
+                11 => self.delete_selected_frame(),
+                12 => self.bring_front(),
+                13 => self.send_back(),
+                14 => {
                     self.snapshot();
                     self.pub_.pages.push(Vec::new());
                     self.active_page = self.pub_.pages.len() - 1;
                     self.sel_frame = None;
                     self.status = format!("Added page {}", self.active_page + 1);
                 }
-                14 => {
+                15 => {
                     self.snapshot();
                     duplicate_page(&mut self.pub_, &mut self.active_page, &mut self.sel_frame);
                     self.status = format!("Duplicated to page {}", self.active_page + 1);
                 }
-                15 => {
+                16 => {
                     if self.pub_.pages.len() > 1 {
                         self.snapshot();
                         delete_page(&mut self.pub_, &mut self.active_page, &mut self.sel_frame);
@@ -1214,19 +1258,19 @@ impl PressApp {
                         self.status = "Cannot delete the last remaining page".into();
                     }
                 }
-                16 => self.load_template("flyer"),
-                17 => self.load_template("brochure"),
-                18 => self.load_template("card"),
-                19 => self.show_guides = !self.show_guides,
-                20 => self.snap_grid = !self.snap_grid,
-                21 => {
+                17 => self.load_template("flyer"),
+                18 => self.load_template("brochure"),
+                19 => self.load_template("card"),
+                20 => self.show_guides = !self.show_guides,
+                21 => self.snap_grid = !self.snap_grid,
+                22 => {
                     self.snapshot();
                     self.pub_.use_cmyk = !self.pub_.use_cmyk;
                 }
-                22 => self.zoom = 0.5,
-                23 => self.zoom = 0.75,
-                24 => self.zoom = 1.0,
-                25 => self.zoom = 1.25,
+                23 => self.zoom = 0.5,
+                24 => self.zoom = 0.75,
+                25 => self.zoom = 1.0,
+                26 => self.zoom = 1.25,
                 _ => {}
             }
         }
@@ -1270,6 +1314,10 @@ impl eframe::App for PressApp {
                     ui.separator();
                     if ui.button("Export Print PDF... (Ctrl+P)").clicked() {
                         self.export_pdf();
+                        ui.close();
+                    }
+                    if ui.button("Preflight Report...").clicked() {
+                        self.run_preflight();
                         ui.close();
                     }
                 });
@@ -1356,6 +1404,12 @@ impl eframe::App for PressApp {
                 if ui.button("+ Image").clicked() {
                     self.add_frame(FrameKind::ImagePlaceholder);
                 }
+                ui.separator();
+                if ui.button("Preflight").clicked() {
+                    self.run_preflight();
+                }
+                ui.checkbox(&mut self.show_master, "Master");
+                ui.checkbox(&mut self.snap_guides, "Snap Guides");
                 ui.separator();
                 if ui.button("Commands").clicked() {
                     self.palette_open = true;
@@ -1711,6 +1765,46 @@ impl eframe::App for PressApp {
                         ));
 
                         ui.separator();
+                        ui.strong("CMYK Print Swatches");
+                        ui.horizontal_wrapped(|ui| {
+                            for sw in self.swatch_lib.all() {
+                                let sw_rgb = sw.to_rgb();
+                                let (sr, resp) = ui.allocate_exact_size(
+                                    egui::vec2(18.0, 18.0),
+                                    egui::Sense::click(),
+                                );
+                                ui.painter().rect_filled(sr, 3.0, to_egui_color(sw_rgb));
+                                let border = if frame.fill == sw_rgb {
+                                    egui::Stroke::new(2.0, to_egui_color(accent))
+                                } else {
+                                    egui::Stroke::new(0.8, egui::Color32::from_gray(150))
+                                };
+                                ui.painter()
+                                    .rect_stroke(sr, 3.0, border, egui::StrokeKind::Inside);
+                                if resp
+                                    .on_hover_text(format!(
+                                        "{} — C:{:.0}% M:{:.0}% Y:{:.0}% K:{:.0}% (Ink {:.0}%)",
+                                        sw.name,
+                                        sw.c * 100.0,
+                                        sw.m * 100.0,
+                                        sw.y * 100.0,
+                                        sw.k * 100.0,
+                                        sw.total_ink_coverage_pct()
+                                    ))
+                                    .clicked()
+                                {
+                                    frame.fill = sw_rgb;
+                                    dirty_change = true;
+                                    status_msg = Some(format!(
+                                        "Applied CMYK swatch '{}' ({:.0}% ink)",
+                                        sw.name,
+                                        sw.total_ink_coverage_pct()
+                                    ));
+                                }
+                            }
+                        });
+
+                        ui.separator();
                         ui.strong("Text Color");
                         ui.horizontal_wrapped(|ui| {
                             if ui
@@ -1879,6 +1973,92 @@ impl eframe::App for PressApp {
                         ) {
                             bg_painter.add(s);
                         }
+                    }
+                    let guide_stroke = egui::Stroke::new(
+                        0.75,
+                        egui::Color32::from_rgba_unmultiplied(14, 165, 233, 130),
+                    );
+                    for g in &self.custom_guides {
+                        match g.orientation {
+                            press_ops::GuideOrientation::Vertical if g.position_pt <= pw => {
+                                let gx = page_rect.left() + g.position_pt * zoom;
+                                bg_painter.line_segment(
+                                    [
+                                        egui::pos2(gx, page_rect.top()),
+                                        egui::pos2(gx, page_rect.bottom()),
+                                    ],
+                                    guide_stroke,
+                                );
+                            }
+                            press_ops::GuideOrientation::Horizontal if g.position_pt <= ph => {
+                                let gy = page_rect.top() + g.position_pt * zoom;
+                                bg_painter.line_segment(
+                                    [
+                                        egui::pos2(page_rect.left(), gy),
+                                        egui::pos2(page_rect.right(), gy),
+                                    ],
+                                    guide_stroke,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if self.show_master {
+                    let page_num = self.active_page + 1;
+                    let total_pages = self.pub_.pages.len().max(1);
+                    let m_col = egui::Color32::from_rgba_unmultiplied(100, 116, 139, 190);
+                    let m_font = egui::FontId::proportional((9.0 * zoom).clamp(7.0, 12.0));
+                    if let Some(ref hf) = self.master_page.header {
+                        let txt = press_ops::resolve_page_number_tokens(
+                            &hf.text_template,
+                            page_num,
+                            total_pages,
+                        );
+                        bg_painter.text(
+                            egui::pos2(
+                                page_rect.left() + hf.x * zoom,
+                                page_rect.top() + hf.y * zoom,
+                            ),
+                            egui::Align2::LEFT_TOP,
+                            txt,
+                            m_font.clone(),
+                            m_col,
+                        );
+                    }
+                    if let Some(ref ff) = self.master_page.footer {
+                        let txt = press_ops::resolve_page_number_tokens(
+                            &ff.text_template,
+                            page_num,
+                            total_pages,
+                        );
+                        bg_painter.text(
+                            egui::pos2(
+                                page_rect.left() + ff.x * zoom,
+                                page_rect.bottom() - (16.0 * zoom),
+                            ),
+                            egui::Align2::LEFT_TOP,
+                            txt,
+                            m_font.clone(),
+                            m_col,
+                        );
+                    }
+                    if let Some(ref pf) = self.master_page.page_number {
+                        let txt = press_ops::resolve_page_number_tokens(
+                            &pf.text_template,
+                            page_num,
+                            total_pages,
+                        );
+                        bg_painter.text(
+                            egui::pos2(
+                                page_rect.right() - (36.0 * zoom),
+                                page_rect.bottom() - (16.0 * zoom),
+                            ),
+                            egui::Align2::RIGHT_TOP,
+                            txt,
+                            m_font,
+                            m_col,
+                        );
                     }
                 }
                 if self.snap_grid && zoom >= 0.5 {
@@ -2088,8 +2268,18 @@ impl eframe::App for PressApp {
                     if let Some(page) = self.pub_.pages.get_mut(self.active_page)
                         && let Some(f) = page.get_mut(i)
                     {
-                        f.x = snap_pt((f.x + delta.x / zoom).max(0.0), self.snap_grid).max(0.0);
-                        f.y = snap_pt((f.y + delta.y / zoom).max(0.0), self.snap_grid).max(0.0);
+                        let mut nx =
+                            snap_pt((f.x + delta.x / zoom).max(0.0), self.snap_grid).max(0.0);
+                        let mut ny =
+                            snap_pt((f.y + delta.y / zoom).max(0.0), self.snap_grid).max(0.0);
+                        if self.snap_guides {
+                            let (sx, sy) =
+                                press_ops::snap_point_to_guides(nx, ny, &self.custom_guides, 6.0);
+                            nx = sx.max(0.0);
+                            ny = sy.max(0.0);
+                        }
+                        f.x = nx;
+                        f.y = ny;
                     }
                     self.sel_frame = Some(i);
                     self.dirty = true;
@@ -2116,6 +2306,76 @@ impl eframe::App for PressApp {
                 self.drag_snapshot_taken = false;
             }
         });
+
+        if self.preflight_open {
+            let mut open = self.preflight_open;
+            let mut rerun = false;
+            let mut jump_target: Option<(usize, Option<u64>)> = None;
+            egui::Window::new("Preflight Report")
+                .open(&mut open)
+                .default_width(480.0)
+                .default_height(320.0)
+                .resizable(true)
+                .show(&ctx, |ui| {
+                    let (errors, warnings, infos) =
+                        press_ops::preflight_summary(&self.preflight_issues);
+                    ui.horizontal(|ui| {
+                        ui.strong(format!(
+                            "{errors} Error(s)  |  {warnings} Warning(s)  |  {infos} Info(s)"
+                        ));
+                        if ui.button("Re-run").clicked() {
+                            rerun = true;
+                        }
+                    });
+                    ui.separator();
+                    if self.preflight_issues.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(22, 163, 74),
+                            "No preflight issues found. Publication is ready for print.",
+                        );
+                    } else {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            for issue in &self.preflight_issues {
+                                let (badge, color) = match issue.severity {
+                                    press_ops::PreflightSeverity::Error => {
+                                        ("ERROR", egui::Color32::from_rgb(220, 38, 38))
+                                    }
+                                    press_ops::PreflightSeverity::Warning => {
+                                        ("WARN", egui::Color32::from_rgb(217, 119, 6))
+                                    }
+                                    press_ops::PreflightSeverity::Info => {
+                                        ("INFO", egui::Color32::from_rgb(2, 132, 199))
+                                    }
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(color, format!("[{badge}]"));
+                                    ui.label(format!(
+                                        "P{} {}: {}",
+                                        issue.page_index + 1,
+                                        issue.code,
+                                        issue.message
+                                    ));
+                                    if ui.small_button("Go").clicked() {
+                                        jump_target = Some((issue.page_index, issue.frame_id));
+                                    }
+                                });
+                            }
+                        });
+                    }
+                });
+            self.preflight_open = open;
+            if rerun {
+                self.run_preflight();
+            }
+            if let Some((p_idx, fid)) = jump_target
+                && p_idx < self.pub_.pages.len()
+            {
+                self.active_page = p_idx;
+                self.sel_frame =
+                    fid.and_then(|id| self.pub_.pages[p_idx].iter().position(|f| f.id == id));
+                self.status = format!("Jumped to preflight issue on page {}", p_idx + 1);
+            }
+        }
     }
 }
 

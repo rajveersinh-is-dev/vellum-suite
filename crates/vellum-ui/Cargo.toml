@@ -10,3 +10,4 @@ vellum-core.workspace = true
 eframe.workspace = true
 egui.workspace = true
 rfd.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }

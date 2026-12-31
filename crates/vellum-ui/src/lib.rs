@@ -9,6 +9,9 @@ use eframe::egui;
 use std::path::PathBuf;
 use vellum_core::{ChartKind, ChartSpec, ColorRgba, SuitePreferences, ThemeMode};
 
+pub mod raster;
+pub use raster::*;
+
 pub const ACCENT_PRESETS: &[(&str, ColorRgba)] = &[
     ("Teal", ColorRgba::ACCENT_TEAL),
     ("Blue", ColorRgba::ACCENT_BLUE),

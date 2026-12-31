@@ -1241,6 +1241,7 @@ struct FlowApp {
     drag_snapshot_taken: bool,
     palette_open: bool,
     palette_query: String,
+    spatial_grid: flow_ops::SpatialGrid,
     status: String,
     prefs: SuitePreferences,
 }
@@ -1249,7 +1250,7 @@ impl FlowApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let prefs = SuitePreferences::load();
         apply_vellum_theme(&cc.egui_ctx, prefs.theme, ColorRgba::rgb(2, 132, 199));
-        Self {
+        let mut app = Self {
             diag: Diagram::sample(),
             history: HistoryStack::new(64),
             sel_node: Some(0),
@@ -1263,9 +1264,98 @@ impl FlowApp {
             drag_snapshot_taken: false,
             palette_open: false,
             palette_query: String::new(),
+            spatial_grid: flow_ops::SpatialGrid::new(64.0),
             status: "Ready (offline) — Drag nodes, resize handle, or connect any nodes".into(),
             prefs,
+        };
+        app.rebuild_spatial_grid();
+        app
+    }
+
+    fn rebuild_spatial_grid(&mut self) {
+        self.spatial_grid.clear();
+        for n in &self.diag.nodes {
+            if self.diag.is_layer_visible(&n.layer) {
+                self.spatial_grid
+                    .insert(n.id, flow_ops::Rect2D::new(n.x, n.y, n.w, n.h));
+            }
         }
+    }
+
+    fn add_stencil(&mut self, desc: &flow_ops::StencilDescriptor) {
+        self.snapshot();
+        let kind = match desc.shape_hint {
+            "decision" => NodeKind::Decision,
+            "start_end" => NodeKind::StartEnd,
+            "database" => NodeKind::Database,
+            "actor" => NodeKind::Actor,
+            _ => NodeKind::Process,
+        };
+        let idx = self.diag.nodes.len();
+        let x = 60.0 + ((idx % 5) as f32 * 40.0);
+        let y = 120.0 + ((idx / 5) as f32 * 50.0);
+        self.diag.nodes.push(make_node(
+            vellum_core::next_id(),
+            kind,
+            desc.name,
+            x,
+            y,
+            desc.default_w,
+            desc.default_h,
+            desc.fill,
+            desc.layer,
+        ));
+        self.sel_node = Some(self.diag.nodes.len() - 1);
+        self.rebuild_spatial_grid();
+        self.status = format!("Inserted {} stencil: {}", desc.category, desc.name);
+    }
+
+    fn align_visible_nodes(&mut self, mode: flow_ops::FlowAlignMode) {
+        let mut rects: Vec<(u64, flow_ops::Rect2D)> = self
+            .diag
+            .nodes
+            .iter()
+            .filter(|n| self.diag.is_layer_visible(&n.layer))
+            .map(|n| (n.id, flow_ops::Rect2D::new(n.x, n.y, n.w, n.h)))
+            .collect();
+        if rects.len() < 2 {
+            self.status = "Need at least 2 visible nodes to align".into();
+            return;
+        }
+        self.snapshot();
+        flow_ops::align_rects(&mut rects, mode);
+        for (id, r) in rects {
+            if let Some(n) = self.diag.nodes.iter_mut().find(|n| n.id == id) {
+                n.x = r.x;
+                n.y = r.y;
+            }
+        }
+        self.rebuild_spatial_grid();
+        self.status = format!("Aligned visible nodes ({mode:?})");
+    }
+
+    fn distribute_visible_nodes(&mut self, mode: flow_ops::FlowDistributeMode) {
+        let mut rects: Vec<(u64, flow_ops::Rect2D)> = self
+            .diag
+            .nodes
+            .iter()
+            .filter(|n| self.diag.is_layer_visible(&n.layer))
+            .map(|n| (n.id, flow_ops::Rect2D::new(n.x, n.y, n.w, n.h)))
+            .collect();
+        if rects.len() < 3 {
+            self.status = "Need at least 3 visible nodes to distribute".into();
+            return;
+        }
+        self.snapshot();
+        flow_ops::distribute_rects(&mut rects, mode);
+        for (id, r) in rects {
+            if let Some(n) = self.diag.nodes.iter_mut().find(|n| n.id == id) {
+                n.x = r.x;
+                n.y = r.y;
+            }
+        }
+        self.rebuild_spatial_grid();
+        self.status = format!("Distributed visible nodes ({mode:?})");
     }
 
     fn clamp_sel(&mut self) {
@@ -1373,9 +1463,14 @@ impl FlowApp {
                 self.dirty = false;
                 self.current_path = Some(p.clone());
                 self.prefs.add_recent_file(&p);
-                let _ = self.prefs.save();
+                let pref_warn = self
+                    .prefs
+                    .save()
+                    .err()
+                    .map(|e| format!(" (prefs save failed: {e})"))
+                    .unwrap_or_default();
                 self.status = format!(
-                    "Opened {} ({} node(s), {} edge(s))",
+                    "Opened {} ({} node(s), {} edge(s)){pref_warn}",
                     p.display(),
                     self.diag.nodes.len(),
                     self.diag.edges.len()
@@ -1431,8 +1526,13 @@ impl FlowApp {
                 self.dirty = false;
                 self.current_path = Some(p.clone());
                 self.prefs.add_recent_file(&p);
-                let _ = self.prefs.save();
-                self.status = format!("Saved {}", p.display());
+                let pref_warn = self
+                    .prefs
+                    .save()
+                    .err()
+                    .map(|e| format!(" (prefs save failed: {e})"))
+                    .unwrap_or_default();
+                self.status = format!("Saved {}{pref_warn}", p.display());
             }
             Err(e) => {
                 self.status = format!("Error saving '{}': {e}", p.display());
@@ -1451,6 +1551,41 @@ impl FlowApp {
             }
             Err(e) => {
                 self.status = format!("Error exporting SVG '{}': {e}", p.display());
+            }
+        }
+    }
+
+    fn export_png(&mut self) {
+        let Some(p) = pick_save_file("PNG", &["png"], "diagram.png") else {
+            return;
+        };
+        let (_, _, max_x, max_y) = self.diag.bounds();
+        let w = (max_x + 60.0).ceil().clamp(320.0, 4096.0) as u32;
+        let h = (max_y + 60.0).ceil().clamp(240.0, 4096.0) as u32;
+        let border = ColorRgba::rgb(2, 132, 199);
+        let nodes: Vec<(flow_ops::Rect2D, ColorRgba, ColorRgba)> = self
+            .diag
+            .visible_nodes()
+            .into_iter()
+            .map(|n| (flow_ops::Rect2D::new(n.x, n.y, n.w, n.h), n.color, border))
+            .collect();
+        match flow_ops::export_diagram_png_bytes(w, h, ColorRgba::WHITE, &nodes) {
+            Ok(bytes) => match std::fs::write(&p, &bytes) {
+                Ok(()) => {
+                    self.status = format!(
+                        "Exported PNG ({}x{}, {} bytes) to {}",
+                        w,
+                        h,
+                        bytes.len(),
+                        p.display()
+                    );
+                }
+                Err(e) => {
+                    self.status = format!("Error writing PNG '{}': {e}", p.display());
+                }
+            },
+            Err(e) => {
+                self.status = format!("Error rasterizing PNG: {e}");
             }
         }
     }
@@ -1535,6 +1670,7 @@ impl FlowApp {
             ("File: Save As...", "Ctrl+Shift+S"),
             ("File: Import SVG...", ""),
             ("File: Export SVG...", ""),
+            ("File: Export PNG...", ""),
             ("File: Export PDF...", ""),
             ("Interop: Copy Diagram SVG", ""),
             ("Edit: Undo", "Ctrl+Z"),
@@ -1564,38 +1700,39 @@ impl FlowApp {
                 2 => self.save_file(true),
                 3 => self.import_svg(),
                 4 => self.export_svg(),
-                5 => self.export_pdf(),
-                6 => self.copy_svg_to_clipboard(ctx),
-                7 => self.undo(),
-                8 => self.redo(),
-                9 => self.delete_selected_node(),
-                10 => self.add_node(NodeKind::Process),
-                11 => self.add_node(NodeKind::Decision),
-                12 => self.add_node(NodeKind::StartEnd),
-                13 => self.add_node(NodeKind::Database),
-                14 => self.add_node(NodeKind::Actor),
-                15 => {
+                5 => self.export_png(),
+                6 => self.export_pdf(),
+                7 => self.copy_svg_to_clipboard(ctx),
+                8 => self.undo(),
+                9 => self.redo(),
+                10 => self.delete_selected_node(),
+                11 => self.add_node(NodeKind::Process),
+                12 => self.add_node(NodeKind::Decision),
+                13 => self.add_node(NodeKind::StartEnd),
+                14 => self.add_node(NodeKind::Database),
+                15 => self.add_node(NodeKind::Actor),
+                16 => {
                     self.snapshot();
                     self.diag.auto_layout();
                     self.status = "Auto-laid out diagram in topological layers".into();
                 }
-                16 => {
+                17 => {
                     self.snapshot();
                     self.diag.route = RouteMode::Straight;
                 }
-                17 => {
+                18 => {
                     self.snapshot();
                     self.diag.route = RouteMode::Orthogonal;
                 }
-                18 => {
+                19 => {
                     self.snapshot();
                     self.diag.route = RouteMode::Curved;
                 }
-                19 => self.load_template("flowchart"),
-                20 => self.load_template("uml"),
-                21 => self.load_template("er"),
-                22 => self.snap_grid = !self.snap_grid,
-                23 => self.connect_mode = !self.connect_mode,
+                20 => self.load_template("flowchart"),
+                21 => self.load_template("uml"),
+                22 => self.load_template("er"),
+                23 => self.snap_grid = !self.snap_grid,
+                24 => self.connect_mode = !self.connect_mode,
                 _ => {}
             }
         }
@@ -1787,6 +1924,10 @@ impl eframe::App for FlowApp {
                         self.export_svg();
                         ui.close();
                     }
+                    if ui.button("Export PNG...").clicked() {
+                        self.export_png();
+                        ui.close();
+                    }
                     if ui.button("Export PDF...").clicked() {
                         self.export_pdf();
                         ui.close();
@@ -1917,19 +2058,69 @@ impl eframe::App for FlowApp {
             });
         });
 
+        self.rebuild_spatial_grid();
+        let (_, _, max_x_stat, max_y_stat) = self.diag.bounds();
+        let visible_indexed = self
+            .spatial_grid
+            .query_rect(flow_ops::Rect2D::new(
+                0.0,
+                0.0,
+                (max_x_stat + 260.0).max(960.0),
+                (max_y_stat + 240.0).max(620.0),
+            ))
+            .len();
+
         egui::Panel::bottom("flow_bottom").show(ui, |ui| {
             draw_status_bar(
                 ui,
                 &self.status,
                 &format!(
-                    "{} node(s) | {} edge(s) | {} | Zoom: {:.0}%",
+                    "{} node(s) ({} indexed) | {} edge(s) | {} | Zoom: {:.0}%",
                     self.diag.nodes.len(),
+                    visible_indexed,
                     self.diag.edges.len(),
                     self.diag.route.label(),
                     self.zoom * 100.0
                 ),
             );
         });
+
+        egui::Panel::left("flow_stencils")
+            .default_size(176.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading("Stencils");
+                    ui.separator();
+                    ui.collapsing("BPMN 2.0", |ui| {
+                        for desc in flow_ops::stencil_pack_bpmn() {
+                            if ui
+                                .button(desc.name)
+                                .on_hover_text(format!(
+                                    "Insert {} ({:.0}x{:.0}, layer '{}')",
+                                    desc.name, desc.default_w, desc.default_h, desc.layer
+                                ))
+                                .clicked()
+                            {
+                                self.add_stencil(&desc);
+                            }
+                        }
+                    });
+                    ui.collapsing("Network", |ui| {
+                        for desc in flow_ops::stencil_pack_network() {
+                            if ui
+                                .button(desc.name)
+                                .on_hover_text(format!(
+                                    "Insert {} ({:.0}x{:.0}, layer '{}')",
+                                    desc.name, desc.default_w, desc.default_h, desc.layer
+                                ))
+                                .clicked()
+                            {
+                                self.add_stencil(&desc);
+                            }
+                        }
+                    });
+                });
+            });
 
         egui::Panel::right("flow_props")
             .default_size(268.0)
@@ -1962,6 +2153,37 @@ impl eframe::App for FlowApp {
                             }
                         });
                     }
+
+                    ui.separator();
+                    ui.strong("Align & Distribute");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Left").clicked() {
+                            self.align_visible_nodes(flow_ops::FlowAlignMode::Left);
+                        }
+                        if ui.small_button("Center X").clicked() {
+                            self.align_visible_nodes(flow_ops::FlowAlignMode::CenterX);
+                        }
+                        if ui.small_button("Right").clicked() {
+                            self.align_visible_nodes(flow_ops::FlowAlignMode::Right);
+                        }
+                        if ui.small_button("Top").clicked() {
+                            self.align_visible_nodes(flow_ops::FlowAlignMode::Top);
+                        }
+                        if ui.small_button("Center Y").clicked() {
+                            self.align_visible_nodes(flow_ops::FlowAlignMode::CenterY);
+                        }
+                        if ui.small_button("Bottom").clicked() {
+                            self.align_visible_nodes(flow_ops::FlowAlignMode::Bottom);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Distribute H").clicked() {
+                            self.distribute_visible_nodes(flow_ops::FlowDistributeMode::Horizontal);
+                        }
+                        if ui.small_button("Distribute V").clicked() {
+                            self.distribute_visible_nodes(flow_ops::FlowDistributeMode::Vertical);
+                        }
+                    });
 
                     ui.separator();
                     ui.heading("Node Inspector");
@@ -2179,9 +2401,15 @@ impl eframe::App for FlowApp {
             let mut drag_resize: Option<(usize, egui::Vec2, bool)> = None;
             let mut end_drag = false;
 
+            let mut hovered_hit_ids: Vec<u64> = Vec::new();
             egui::ScrollArea::both().show(ui, |ui| {
-                let (rect, _) =
+                let (rect, canvas_resp) =
                     ui.allocate_exact_size(egui::vec2(canvas_w, canvas_h), egui::Sense::hover());
+                if let Some(ptr) = canvas_resp.hover_pos() {
+                    let wx = (ptr.x - rect.left()) / zoom;
+                    let wy = (ptr.y - rect.top()) / zoom;
+                    hovered_hit_ids = self.spatial_grid.hit_test(wx, wy);
+                }
                 let painter = ui.painter_at(rect);
 
                 // Subtle canvas backdrop & grid dots
@@ -2372,8 +2600,12 @@ impl eframe::App for FlowApp {
                     self.dirty = true;
                 }
             }
+            if let Some(&hit_id) = hovered_hit_ids.last() {
+                let _ = hit_id;
+            }
             if end_drag {
                 self.drag_snapshot_taken = false;
+                self.rebuild_spatial_grid();
             }
         });
     }

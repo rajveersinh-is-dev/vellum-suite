@@ -433,6 +433,19 @@ struct MailApp {
     task_title: String,
     task_due: String,
 
+    // Threading, Rules & optional disabled-by-default Sync Settings
+    thread_view: bool,
+    collapsed_threads: HashSet<String>,
+    rules: Vec<mail_ops::MailRule>,
+    show_rules_panel: bool,
+    new_rule_name: String,
+    new_rule_from: String,
+    new_rule_subject: String,
+    new_rule_folder: String,
+    sync_cfg: mail_ops::SyncConfig,
+    sync_dialog_open: bool,
+    sync_validation_errors: Vec<String>,
+
     palette_open: bool,
     palette_query: String,
     status: String,
@@ -479,6 +492,27 @@ impl MailApp {
             task_edit_idx: None,
             task_title: String::new(),
             task_due: add_days_ymd(&today, 3),
+            thread_view: true,
+            collapsed_threads: HashSet::new(),
+            rules: vec![mail_ops::MailRule {
+                id: "rule-newsletters".into(),
+                name: "Archive Newsletters".into(),
+                enabled: true,
+                stop_processing: false,
+                condition: mail_ops::RuleCondition::FromContains("newsletter@".into()),
+                actions: vec![
+                    mail_ops::RuleAction::MoveToFolder("Archive".into()),
+                    mail_ops::RuleAction::MarkRead,
+                ],
+            }],
+            show_rules_panel: false,
+            new_rule_name: String::new(),
+            new_rule_from: String::new(),
+            new_rule_subject: String::new(),
+            new_rule_folder: "Archive".into(),
+            sync_cfg: mail_ops::SyncConfig::default(),
+            sync_dialog_open: false,
+            sync_validation_errors: Vec::new(),
             palette_open: false,
             palette_query: String::new(),
             status: "Offline mode — queued mail stays local (no background network calls)".into(),
@@ -677,8 +711,14 @@ impl MailApp {
                     self.editing_draft_idx = None;
                     self.validate_sel_msg();
                     self.prefs.add_recent_file(&p);
-                    let _ = self.prefs.save();
-                    self.set_status(format!("Opened {}", p.display()), false);
+                    if let Err(e) = self.prefs.save() {
+                        self.set_status(
+                            format!("Opened {} (prefs warning: {e})", p.display()),
+                            false,
+                        );
+                    } else {
+                        self.set_status(format!("Opened {}", p.display()), false);
+                    }
                 }
                 Err(e) => self.set_status(format!("Open failed: {e}"), true),
             }
@@ -698,8 +738,14 @@ impl MailApp {
                     self.history.mark_saved();
                     self.dirty = false;
                     self.prefs.add_recent_file(&p);
-                    let _ = self.prefs.save();
-                    self.set_status(format!("Saved locally: {}", p.display()), false);
+                    if let Err(e) = self.prefs.save() {
+                        self.set_status(
+                            format!("Saved locally: {} (prefs warning: {e})", p.display()),
+                            false,
+                        );
+                    } else {
+                        self.set_status(format!("Saved locally: {}", p.display()), false);
+                    }
                 }
                 Err(e) => self.set_status(format!("Save failed: {e}"), true),
             }
@@ -776,6 +822,166 @@ impl MailApp {
             }
         }
     }
+
+    fn export_contacts_vcf_dialog(&mut self) {
+        if let Some(p) = pick_save_file("vCard", &["vcf"], "contacts.vcf") {
+            let data = mail_ops::export_contacts_vcard(&self.store.contacts);
+            match std::fs::write(&p, data) {
+                Ok(()) => self.set_status(format!("Exported vCard: {}", p.display()), false),
+                Err(e) => self.set_status(format!("vCard export failed: {e}"), true),
+            }
+        }
+    }
+
+    fn import_contacts_vcf_dialog(&mut self) {
+        if let Some(p) = pick_open_file("vCard", &["vcf"]) {
+            match std::fs::read_to_string(&p) {
+                Ok(raw) => {
+                    let imported = mail_ops::import_contacts_vcard(&raw);
+                    let count = imported.len();
+                    if count == 0 {
+                        self.set_status("No contacts found in vCard file", true);
+                        return;
+                    }
+                    self.record_undo();
+                    self.store.contacts.extend(imported);
+                    self.set_status(
+                        format!("Imported {count} contact(s) from {}", p.display()),
+                        false,
+                    );
+                }
+                Err(e) => self.set_status(format!("vCard import failed: {e}"), true),
+            }
+        }
+    }
+
+    fn export_events_ics_dialog(&mut self) {
+        if let Some(p) = pick_save_file("iCalendar", &["ics"], "calendar.ics") {
+            let rec_events: Vec<mail_ops::RecurringEvent> = self
+                .store
+                .events
+                .iter()
+                .enumerate()
+                .map(|(i, ev)| mail_ops::RecurringEvent {
+                    id: format!("ev-{i}"),
+                    title: ev.title.clone(),
+                    start_date: ev.date.clone(),
+                    time: ev.time.clone(),
+                    duration_mins: ev.duration_mins,
+                    reminder_minutes_before: 15,
+                    recurrence: None,
+                })
+                .collect();
+            let data = mail_ops::export_events_ics(&rec_events);
+            match std::fs::write(&p, data) {
+                Ok(()) => self.set_status(format!("Exported iCal: {}", p.display()), false),
+                Err(e) => self.set_status(format!("iCal export failed: {e}"), true),
+            }
+        }
+    }
+
+    fn import_events_ics_dialog(&mut self) {
+        if let Some(p) = pick_open_file("iCalendar", &["ics"]) {
+            match std::fs::read_to_string(&p) {
+                Ok(raw) => {
+                    let imported = mail_ops::import_events_ics(&raw);
+                    let count = imported.len();
+                    if count == 0 {
+                        self.set_status("No events found in iCal file", true);
+                        return;
+                    }
+                    self.record_undo();
+                    for ev in imported {
+                        self.store.events.push(CalEvent {
+                            date: ev.start_date,
+                            time: ev.time,
+                            title: ev.title,
+                            duration_mins: ev.duration_mins,
+                        });
+                    }
+                    self.set_status(
+                        format!("Imported {count} event(s) from {}", p.display()),
+                        false,
+                    );
+                }
+                Err(e) => self.set_status(format!("iCal import failed: {e}"), true),
+            }
+        }
+    }
+
+    fn run_mail_rules(&mut self) {
+        if self.rules.is_empty() {
+            self.set_status("No mail rules configured", false);
+            return;
+        }
+        let mut matched = 0usize;
+        let mut moved = 0usize;
+        let mut marked_read = 0usize;
+        let mut flagged = 0usize;
+        let mut deleted = 0usize;
+
+        let mut outcomes: Vec<(usize, mail_ops::RuleOutcome)> = Vec::new();
+        for (i, m) in self.store.messages.iter().enumerate() {
+            if m.folder != "Inbox" {
+                continue;
+            }
+            let view = mail_ops::RuleMessageView {
+                from: &m.from,
+                to: &m.to,
+                subject: &m.subject,
+                body: &m.body,
+                has_attachment: !m.attachments.is_empty(),
+            };
+            let outcome = mail_ops::evaluate_rules(&self.rules, &view);
+            if !outcome.matched_rule_ids.is_empty() {
+                outcomes.push((i, outcome));
+            }
+        }
+
+        if outcomes.is_empty() {
+            self.set_status("Rules evaluated: 0 Inbox message(s) matched", false);
+            return;
+        }
+
+        self.record_undo();
+        let mut to_delete = Vec::new();
+        for (i, outcome) in outcomes {
+            matched += 1;
+            if outcome.delete {
+                to_delete.push(i);
+                continue;
+            }
+            if let Some(m) = self.store.messages.get_mut(i) {
+                if let Some(folder) = outcome.move_to_folder
+                    && m.folder != folder
+                {
+                    m.folder = folder;
+                    moved += 1;
+                }
+                if outcome.mark_read && !m.read {
+                    m.read = true;
+                    marked_read += 1;
+                }
+                if outcome.flag && !m.starred {
+                    m.starred = true;
+                    flagged += 1;
+                }
+            }
+        }
+        to_delete.sort_unstable();
+        to_delete.reverse();
+        for idx in to_delete {
+            self.store.messages.remove(idx);
+            deleted += 1;
+        }
+        self.validate_sel_msg();
+        self.set_status(
+            format!(
+                "Rules matched {matched} message(s): {moved} moved, {marked_read} read, {flagged} starred, {deleted} deleted"
+            ),
+            false,
+        );
+    }
 }
 
 impl eframe::App for MailApp {
@@ -825,6 +1031,12 @@ impl eframe::App for MailApp {
             ("Import .mbox...", ""),
             ("Export Selected .eml...", ""),
             ("Export All .mbox...", ""),
+            ("Import Contacts (.vcf)...", ""),
+            ("Export Contacts (.vcf)...", ""),
+            ("Import Calendar (.ics)...", ""),
+            ("Export Calendar (.ics)...", ""),
+            ("Run Mail Rules", ""),
+            ("Sync Settings...", ""),
             ("Undo", "Ctrl+Z"),
             ("Redo", "Ctrl+Y"),
             ("Search Mail", "Ctrl+F"),
@@ -843,17 +1055,133 @@ impl eframe::App for MailApp {
                 4 => self.import_mbox_dialog(),
                 5 => self.export_selected_eml_dialog(),
                 6 => self.export_all_mbox_dialog(),
-                7 => self.undo(),
-                8 => self.redo(),
-                9 => {
+                7 => self.import_contacts_vcf_dialog(),
+                8 => self.export_contacts_vcf_dialog(),
+                9 => self.import_events_ics_dialog(),
+                10 => self.export_events_ics_dialog(),
+                11 => self.run_mail_rules(),
+                12 => self.sync_dialog_open = true,
+                13 => self.undo(),
+                14 => self.redo(),
+                15 => {
                     self.tab = 0;
                     self.focus_search = true;
                 }
-                10 => self.tab = 1,
-                11 => self.tab = 2,
-                12 => self.tab = 3,
+                16 => self.tab = 1,
+                17 => self.tab = 2,
+                18 => self.tab = 3,
                 _ => {}
             }
+        }
+
+        if self.sync_dialog_open {
+            let mut open = self.sync_dialog_open;
+            egui::Window::new("Optional Sync Settings")
+                .open(&mut open)
+                .resizable(false)
+                .default_width(380.0)
+                .show(&ctx, |ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(14, 116, 144),
+                        "Offline-only by default; telemetry disabled.",
+                    );
+                    ui.weak("Vellum Mail makes zero automatic background network connections.");
+                    ui.separator();
+                    ui.checkbox(
+                        &mut self.sync_cfg.enabled,
+                        "Enable optional manual sync config",
+                    );
+                    ui.add_enabled_ui(self.sync_cfg.enabled, |ui| {
+                        egui::Grid::new("mail_sync_cfg_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label("IMAP Host:");
+                                ui.text_edit_singleline(&mut self.sync_cfg.imap_host);
+                                ui.end_row();
+                                ui.label("IMAP Port:");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.sync_cfg.imap_port)
+                                        .range(0..=65535),
+                                );
+                                ui.end_row();
+                                ui.label("SMTP Host:");
+                                ui.text_edit_singleline(&mut self.sync_cfg.smtp_host);
+                                ui.end_row();
+                                ui.label("SMTP Port:");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.sync_cfg.smtp_port)
+                                        .range(0..=65535),
+                                );
+                                ui.end_row();
+                                ui.label("Username:");
+                                ui.text_edit_singleline(&mut self.sync_cfg.username);
+                                ui.end_row();
+                                ui.label("Security:");
+                                egui::ComboBox::from_id_salt("sync_sec_mode")
+                                    .selected_text(match self.sync_cfg.security_mode {
+                                        mail_ops::SecurityMode::TlsRequired => "TLS Required",
+                                        mail_ops::SecurityMode::StartTls => "STARTTLS",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.sync_cfg.security_mode,
+                                            mail_ops::SecurityMode::TlsRequired,
+                                            "TLS Required",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.sync_cfg.security_mode,
+                                            mail_ops::SecurityMode::StartTls,
+                                            "STARTTLS",
+                                        );
+                                    });
+                                ui.end_row();
+                            });
+                    });
+                    ui.separator();
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(
+                            &mut self.sync_cfg.telemetry_enabled,
+                            "Telemetry (always disabled)",
+                        ),
+                    );
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(
+                            &mut self.sync_cfg.auto_connect,
+                            "Auto-connect (always disabled)",
+                        ),
+                    );
+                    if !self.sync_validation_errors.is_empty() {
+                        ui.separator();
+                        let err_col = egui::Color32::from_rgb(225, 29, 72);
+                        for err in &self.sync_validation_errors {
+                            ui.colored_label(err_col, format!("• {err}"));
+                        }
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Validate Settings").clicked() {
+                            match mail_ops::validate_sync_config(&self.sync_cfg) {
+                                Ok(()) => {
+                                    self.sync_validation_errors.clear();
+                                    let msg = if self.sync_cfg.enabled {
+                                        "Sync config valid (manual only; offline-safe)"
+                                    } else {
+                                        "Sync disabled — Offline-only mode active"
+                                    };
+                                    self.set_status(msg, false);
+                                }
+                                Err(errs) => {
+                                    self.sync_validation_errors = errs;
+                                    self.set_status("Sync config validation failed", true);
+                                }
+                            }
+                        }
+                    });
+                });
+            self.sync_dialog_open = open;
         }
 
         egui::Panel::top("mail_top").show(ui, |ui| {
@@ -897,6 +1225,28 @@ impl eframe::App for MailApp {
                     }
                     if ui.button("Export All .mbox...").clicked() {
                         self.export_all_mbox_dialog();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Import Contacts (.vcf)...").clicked() {
+                        self.import_contacts_vcf_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Export Contacts (.vcf)...").clicked() {
+                        self.export_contacts_vcf_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Import Calendar (.ics)...").clicked() {
+                        self.import_events_ics_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Export Calendar (.ics)...").clicked() {
+                        self.export_events_ics_dialog();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Sync Settings...").clicked() {
+                        self.sync_dialog_open = true;
                         ui.close();
                     }
                 });
@@ -992,7 +1342,112 @@ impl eframe::App for MailApp {
                         self.search.clear();
                         self.validate_sel_msg();
                     }
+                    ui.separator();
+                    ui.checkbox(&mut self.thread_view, "Threaded");
+                    if ui.small_button("Run Rules").clicked() {
+                        self.run_mail_rules();
+                    }
+                    if ui
+                        .selectable_label(self.show_rules_panel, "Rules")
+                        .clicked()
+                    {
+                        self.show_rules_panel = !self.show_rules_panel;
+                    }
+                    if ui.small_button("Sync...").clicked() {
+                        self.sync_dialog_open = true;
+                    }
                 });
+
+                if self.show_rules_panel {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("Automated Rules ({})", self.rules.len()));
+                            if ui.small_button("Run Rules on Inbox").clicked() {
+                                self.run_mail_rules();
+                            }
+                        });
+                        let mut del_rule = None;
+                        for (ri, rule) in self.rules.iter_mut().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(&mut rule.enabled, &rule.name);
+                                if ui.small_button("Delete").clicked() {
+                                    del_rule = Some(ri);
+                                }
+                            });
+                        }
+                        if let Some(ri) = del_rule {
+                            self.rules.remove(ri);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_rule_name)
+                                    .hint_text("Rule name")
+                                    .desired_width(120.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_rule_from)
+                                    .hint_text("From contains")
+                                    .desired_width(120.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_rule_subject)
+                                    .hint_text("Subject contains")
+                                    .desired_width(120.0),
+                            );
+                            ui.label("Move to:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_rule_folder)
+                                    .hint_text("Archive")
+                                    .desired_width(90.0),
+                            );
+                            if ui.small_button("+ Add Rule").clicked() {
+                                let name = self.new_rule_name.trim().to_string();
+                                let from_c = self.new_rule_from.trim().to_string();
+                                let subj_c = self.new_rule_subject.trim().to_string();
+                                if name.is_empty() || (from_c.is_empty() && subj_c.is_empty()) {
+                                    self.set_status(
+                                        "Rule needs a name and From or Subject filter",
+                                        true,
+                                    );
+                                } else {
+                                    let mut conds = Vec::new();
+                                    if !from_c.is_empty() {
+                                        conds.push(mail_ops::RuleCondition::FromContains(from_c));
+                                    }
+                                    if !subj_c.is_empty() {
+                                        conds
+                                            .push(mail_ops::RuleCondition::SubjectContains(subj_c));
+                                    }
+                                    let condition = if conds.len() == 1 {
+                                        conds.pop().unwrap()
+                                    } else {
+                                        mail_ops::RuleCondition::All(conds)
+                                    };
+                                    let dest = if self.new_rule_folder.trim().is_empty() {
+                                        "Archive".into()
+                                    } else {
+                                        self.new_rule_folder.trim().to_string()
+                                    };
+                                    self.rules.push(mail_ops::MailRule {
+                                        id: format!("rule-{}", next_id()),
+                                        name,
+                                        enabled: true,
+                                        stop_processing: false,
+                                        condition,
+                                        actions: vec![
+                                            mail_ops::RuleAction::MoveToFolder(dest),
+                                            mail_ops::RuleAction::MarkRead,
+                                        ],
+                                    });
+                                    self.new_rule_name.clear();
+                                    self.new_rule_from.clear();
+                                    self.new_rule_subject.clear();
+                                    self.set_status("Added mail rule", false);
+                                }
+                            }
+                        });
+                    });
+                }
 
                 if self.folder == "Outbox (Queued)" && self.search.trim().is_empty() {
                     ui.colored_label(
@@ -1021,32 +1476,109 @@ impl eframe::App for MailApp {
                                         "This folder is empty."
                                     });
                                 }
-                                for row in &visible {
-                                    let m = &self.store.messages[row.msg_idx];
-                                    let star = if m.starred { "★ " } else { "" };
-                                    let unread_mark = if !m.read { "● " } else { "" };
-                                    let folder_badge = if searching {
-                                        format!("[{}] ", row.folder)
-                                    } else {
-                                        String::new()
-                                    };
-                                    let thread_badge = MailStore::thread_key_for(m)
-                                        .and_then(|k| thread_counts.get(k))
-                                        .filter(|&&n| n > 1)
-                                        .map(|n| format!(" [Thread:{n}]"))
-                                        .unwrap_or_default();
-                                    let label = format!(
-                                        "{unread_mark}{star}{folder_badge}{} — {} ({}){thread_badge}",
-                                        m.subject, m.from, m.date
+                                if self.thread_view && !searching && !visible.is_empty() {
+                                    let thread_msgs: Vec<mail_ops::ThreadMessage> = visible
+                                        .iter()
+                                        .map(|row| {
+                                            let m = &self.store.messages[row.msg_idx];
+                                            mail_ops::ThreadMessage {
+                                                id: m.message_id.clone(),
+                                                from: m.from.clone(),
+                                                to: m.to.clone(),
+                                                subject: m.subject.clone(),
+                                                date: m.date.clone(),
+                                                in_reply_to: m.in_reply_to.clone(),
+                                                references: Vec::new(),
+                                                read: m.read,
+                                                folder: m.folder.clone(),
+                                            }
+                                        })
+                                        .collect();
+                                    let threads = mail_ops::build_conversation_threads(
+                                        &thread_msgs,
+                                        &self.collapsed_threads,
                                     );
-                                    if ui
-                                        .selectable_label(self.sel_msg == Some(row.msg_idx), label)
-                                        .clicked()
-                                    {
-                                        self.sel_msg = Some(row.msg_idx);
+                                    for thread in &threads {
+                                        let flat = mail_ops::flatten_visible_thread_nodes(thread);
+                                        for (local_idx, depth, is_collapsed) in flat {
+                                            let msg_idx = visible[local_idx].msg_idx;
+                                            let m = &self.store.messages[msg_idx];
+                                            let star = if m.starred { "★ " } else { "" };
+                                            let unread_mark = if !m.read { "● " } else { "" };
+                                            let badge = if depth == 0 && thread.total_messages > 1 {
+                                                format!(
+                                                    " [{} msgs, {} unread]",
+                                                    thread.total_messages, thread.unread_count
+                                                )
+                                            } else {
+                                                String::new()
+                                            };
+                                            ui.horizontal(|ui| {
+                                                if depth > 0 {
+                                                    ui.add_space(depth as f32 * 18.0);
+                                                }
+                                                if depth == 0
+                                                    && thread.total_messages > 1
+                                                    && !m.message_id.is_empty()
+                                                {
+                                                    let caret = if is_collapsed { "▸" } else { "▾" };
+                                                    if ui.small_button(caret).clicked() {
+                                                        if is_collapsed {
+                                                            self.collapsed_threads
+                                                                .remove(&m.message_id);
+                                                        } else {
+                                                            self.collapsed_threads
+                                                                .insert(m.message_id.clone());
+                                                        }
+                                                    }
+                                                }
+                                                let label = format!(
+                                                    "{unread_mark}{star}{} — {} ({}){badge}",
+                                                    m.subject, m.from, m.date
+                                                );
+                                                if ui
+                                                    .selectable_label(
+                                                        self.sel_msg == Some(msg_idx),
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.sel_msg = Some(msg_idx);
+                                                }
+                                            });
+                                        }
                                     }
-                                    if searching && !row.snippet.is_empty() {
-                                        ui.weak(format!("    {}", row.snippet));
+                                } else {
+                                    for row in &visible {
+                                        let m = &self.store.messages[row.msg_idx];
+                                        let star = if m.starred { "★ " } else { "" };
+                                        let unread_mark = if !m.read { "● " } else { "" };
+                                        let folder_badge = if searching {
+                                            format!("[{}] ", row.folder)
+                                        } else {
+                                            String::new()
+                                        };
+                                        let thread_badge = MailStore::thread_key_for(m)
+                                            .and_then(|k| thread_counts.get(k))
+                                            .filter(|&&n| n > 1)
+                                            .map(|n| format!(" [Thread:{n}]"))
+                                            .unwrap_or_default();
+                                        let label = format!(
+                                            "{unread_mark}{star}{folder_badge}{} — {} ({}){thread_badge}",
+                                            m.subject, m.from, m.date
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                self.sel_msg == Some(row.msg_idx),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.sel_msg = Some(row.msg_idx);
+                                        }
+                                        if searching && !row.snippet.is_empty() {
+                                            ui.weak(format!("    {}", row.snippet));
+                                        }
                                     }
                                 }
                             });
@@ -1323,9 +1855,16 @@ impl eframe::App for MailApp {
                             .filter(|ev| ev.date.as_str() >= today.as_str())
                             .count();
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.heading(format!("Calendar — {} {ty}", month_name(tm)));
                             ui.weak(format!("{upcoming} upcoming event(s)"));
+                            ui.separator();
+                            if ui.small_button("Import .ics...").clicked() {
+                                self.import_events_ics_dialog();
+                            }
+                            if ui.small_button("Export .ics...").clicked() {
+                                self.export_events_ics_dialog();
+                            }
                         });
                         // Mini month grid
                         egui::Grid::new("mail_mini_cal")
@@ -1469,7 +2008,16 @@ impl eframe::App for MailApp {
                 egui::ScrollArea::vertical()
                     .id_salt("mail_contacts_scroll")
                     .show(ui, |ui| {
-                        ui.heading("Contacts");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.heading("Contacts");
+                            ui.separator();
+                            if ui.small_button("Import .vcf...").clicked() {
+                                self.import_contacts_vcf_dialog();
+                            }
+                            if ui.small_button("Export .vcf...").clicked() {
+                                self.export_contacts_vcf_dialog();
+                            }
+                        });
                         let mut edit_c = None;
                         let mut del_c = None;
                         for (i, c) in self.store.contacts.iter().enumerate() {

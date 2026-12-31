@@ -1469,6 +1469,20 @@ fn eval_range_2d(
     visiting: &mut HashSet<CellCoord>,
 ) -> Vec<Vec<CellValue>> {
     let trimmed = expr.trim();
+    if let Some(lp) = trimmed.find('(')
+        && trimmed.ends_with(')')
+    {
+        let fname = trimmed[..lp].trim().to_ascii_uppercase();
+        if matches!(fname.as_str(), "UNIQUE" | "SORT" | "FILTER") {
+            let inner = &trimmed[lp + 1..trimmed.len() - 1];
+            let nested_args = super::split_args(inner);
+            if let Ok(grid) =
+                eval_dynamic_array(wb, si, cur_pos, &fname, &nested_args, cache, visiting)
+            {
+                return grid;
+            }
+        }
+    }
     if let Some((start, end)) = trimmed.split_once(':')
         && let (Some((s1, r1, c1)), Some((_, r2, c2))) =
             (wb.resolve_ref(si, start), wb.resolve_ref(si, end))

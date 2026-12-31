@@ -622,6 +622,8 @@ struct PlanApp {
     cached_cpm: CpmResult,
     cpm_dirty: bool,
     selected_task_id: Option<u64>,
+    task_costs: HashMap<u64, (f64, f64)>,
+    baseline_snapshot: Option<plan_ops::BaselineSnapshot>,
     new_name: String,
     new_assignee: String,
     new_dur: u64,
@@ -641,6 +643,12 @@ impl PlanApp {
         let project = Project::sample();
         let cached_cpm = project.compute_cpm();
         let selected_task_id = project.tasks.first().map(|t| t.id);
+        let mut task_costs = HashMap::new();
+        for t in &project.tasks {
+            let planned = t.duration_days as f64 * 800.0;
+            let actual = planned * (t.progress_pct as f64 / 100.0);
+            task_costs.insert(t.id, (planned, actual));
+        }
         Self {
             project,
             history: HistoryStack::new(64),
@@ -649,6 +657,8 @@ impl PlanApp {
             cached_cpm,
             cpm_dirty: false,
             selected_task_id,
+            task_costs,
+            baseline_snapshot: None,
             new_name: String::new(),
             new_assignee: "Unassigned".into(),
             new_dur: 3,
@@ -743,8 +753,14 @@ impl PlanApp {
                     self.history.mark_saved();
                     self.dirty = false;
                     self.prefs.add_recent_file(&p);
-                    let _ = self.prefs.save();
-                    self.set_status(format!("Saved {}", p.display()), false);
+                    if let Err(e) = self.prefs.save() {
+                        self.set_status(
+                            format!("Saved {} (prefs warning: {e})", p.display()),
+                            false,
+                        );
+                    } else {
+                        self.set_status(format!("Saved {}", p.display()), false);
+                    }
                 }
                 Err(e) => self.set_status(format!("Save failed: {e}"), true),
             }
@@ -757,6 +773,192 @@ impl PlanApp {
             match self.project.to_pdf(&self.cached_cpm).save(&p) {
                 Ok(()) => self.set_status(format!("Exported PDF: {}", p.display()), false),
                 Err(e) => self.set_status(format!("PDF export failed: {e}"), true),
+            }
+        }
+    }
+
+    fn build_schedule_report(&self) -> (Vec<plan_ops::Dependency>, plan_ops::ScheduleReport) {
+        let inputs: Vec<plan_ops::SchedTaskInput> = self
+            .project
+            .tasks
+            .iter()
+            .map(|t| plan_ops::SchedTaskInput {
+                id: t.id,
+                name: t.name.clone(),
+                duration_days: t.duration_days,
+            })
+            .collect();
+        let mut deps = Vec::new();
+        for t in &self.project.tasks {
+            for pred_id in t.effective_predecessors() {
+                deps.push(plan_ops::Dependency {
+                    from: pred_id,
+                    to: t.id,
+                    dep_type: plan_ops::DepType::FS,
+                    lag_days: 0,
+                });
+            }
+        }
+        let report = plan_ops::schedule_tasks_with_deps(&inputs, &deps);
+        (deps, report)
+    }
+
+    fn build_export_rows(
+        &self,
+        cpm: &CpmResult,
+    ) -> Vec<(u64, String, String, String, u64, u8, bool, String)> {
+        self.project
+            .tasks
+            .iter()
+            .map(|t| {
+                let (es, ef) = cpm
+                    .timings
+                    .get(&t.id)
+                    .map(|tm| (tm.es, tm.ef))
+                    .unwrap_or((0, t.duration_days));
+                (
+                    t.id,
+                    t.name.clone(),
+                    self.project.calendar_date_for_day(es),
+                    self.project.calendar_date_for_day(ef),
+                    t.duration_days,
+                    t.progress_pct,
+                    t.milestone,
+                    t.assignee.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn build_cost_summary(&self) -> plan_ops::CostSummary {
+        let items: Vec<plan_ops::TaskCost> = self
+            .project
+            .tasks
+            .iter()
+            .map(|t| {
+                let (planned, actual) = self.task_costs.get(&t.id).copied().unwrap_or((0.0, 0.0));
+                plan_ops::TaskCost {
+                    task_id: t.id,
+                    planned,
+                    actual,
+                    progress_pct: t.progress_pct,
+                }
+            })
+            .collect();
+        plan_ops::summarize_project_cost(&items)
+    }
+
+    fn detect_resource_overallocations(
+        &self,
+        sched: &plan_ops::ScheduleReport,
+    ) -> Vec<plan_ops::OverallocationWarning> {
+        let mut res_ids: HashMap<String, u64> = HashMap::new();
+        let mut resources: Vec<plan_ops::Resource> = Vec::new();
+        let mut assignments: Vec<plan_ops::ResourceAssignment> = Vec::new();
+        for t in &self.project.tasks {
+            let name = t.assignee.trim();
+            if name.is_empty() || name.eq_ignore_ascii_case("unassigned") {
+                continue;
+            }
+            let key = name.to_ascii_lowercase();
+            let rid = if let Some(&existing) = res_ids.get(&key) {
+                existing
+            } else {
+                let next_id = resources.len() as u64 + 1;
+                res_ids.insert(key, next_id);
+                resources.push(plan_ops::Resource {
+                    id: next_id,
+                    name: name.to_string(),
+                    max_capacity_pct: 100,
+                    hourly_rate: 100.0,
+                });
+                next_id
+            };
+            assignments.push(plan_ops::ResourceAssignment {
+                task_id: t.id,
+                resource_id: rid,
+                allocation_pct: 100,
+            });
+        }
+        plan_ops::detect_overallocation(&resources, &assignments, sched)
+    }
+
+    fn export_msp_xml_dialog(&mut self) {
+        self.ensure_cpm();
+        if let Some(p) = pick_save_file("MS Project XML", &["xml"], "schedule.xml") {
+            let (deps, _) = self.build_schedule_report();
+            let owned = self.build_export_rows(&self.cached_cpm);
+            let refs: Vec<plan_ops::ExportTask<'_>> = owned
+                .iter()
+                .map(|r| plan_ops::ExportTask {
+                    id: r.0,
+                    name: &r.1,
+                    start_ymd: &r.2,
+                    end_ymd: &r.3,
+                    duration_days: r.4,
+                    progress_pct: r.5,
+                    milestone: r.6,
+                    assignee: &r.7,
+                })
+                .collect();
+            let xml = plan_ops::export_plan_msp_xml(&self.project.title, &refs, &deps);
+            match std::fs::write(&p, xml) {
+                Ok(()) => {
+                    self.set_status(format!("Exported MS Project XML: {}", p.display()), false)
+                }
+                Err(e) => self.set_status(format!("XML export failed: {e}"), true),
+            }
+        }
+    }
+
+    fn export_csv_dialog(&mut self) {
+        self.ensure_cpm();
+        if let Some(p) = pick_save_file("CSV", &["csv"], "schedule.csv") {
+            let owned = self.build_export_rows(&self.cached_cpm);
+            let refs: Vec<plan_ops::ExportTask<'_>> = owned
+                .iter()
+                .map(|r| plan_ops::ExportTask {
+                    id: r.0,
+                    name: &r.1,
+                    start_ymd: &r.2,
+                    end_ymd: &r.3,
+                    duration_days: r.4,
+                    progress_pct: r.5,
+                    milestone: r.6,
+                    assignee: &r.7,
+                })
+                .collect();
+            let csv = plan_ops::export_plan_csv(&refs);
+            match std::fs::write(&p, csv) {
+                Ok(()) => {
+                    self.set_status(format!("Exported formula-safe CSV: {}", p.display()), false)
+                }
+                Err(e) => self.set_status(format!("CSV export failed: {e}"), true),
+            }
+        }
+    }
+
+    fn export_ical_dialog(&mut self) {
+        self.ensure_cpm();
+        if let Some(p) = pick_save_file("iCalendar", &["ics"], "schedule.ics") {
+            let owned = self.build_export_rows(&self.cached_cpm);
+            let refs: Vec<plan_ops::ExportTask<'_>> = owned
+                .iter()
+                .map(|r| plan_ops::ExportTask {
+                    id: r.0,
+                    name: &r.1,
+                    start_ymd: &r.2,
+                    end_ymd: &r.3,
+                    duration_days: r.4,
+                    progress_pct: r.5,
+                    milestone: r.6,
+                    assignee: &r.7,
+                })
+                .collect();
+            let ics = plan_ops::export_plan_ical(&self.project.title, &refs);
+            match std::fs::write(&p, ics) {
+                Ok(()) => self.set_status(format!("Exported iCal: {}", p.display()), false),
+                Err(e) => self.set_status(format!("iCal export failed: {e}"), true),
             }
         }
     }
@@ -836,6 +1038,9 @@ impl eframe::App for PlanApp {
             ("Save .vpln", "Ctrl+S"),
             ("Save As .vpln...", "Ctrl+Shift+S"),
             ("Export Schedule PDF...", ""),
+            ("Export MS Project XML...", ""),
+            ("Export Formula-Safe CSV...", ""),
+            ("Export iCalendar (.ics)...", ""),
             ("Undo", "Ctrl+Z"),
             ("Redo", "Ctrl+Y"),
             ("Capture Baseline", ""),
@@ -851,21 +1056,31 @@ impl eframe::App for PlanApp {
                 1 => self.save_project(false),
                 2 => self.save_project(true),
                 3 => self.export_pdf_dialog(),
-                4 => self.undo(),
-                5 => self.redo(),
-                6 => {
+                4 => self.export_msp_xml_dialog(),
+                5 => self.export_csv_dialog(),
+                6 => self.export_ical_dialog(),
+                7 => self.undo(),
+                8 => self.redo(),
+                9 => {
                     self.ensure_cpm();
                     let snap = self.cached_cpm.clone();
+                    let (_, sched) = self.build_schedule_report();
                     self.record_undo_snapshot();
                     self.project.capture_baseline(&snap);
+                    self.baseline_snapshot = Some(plan_ops::capture_baseline_snapshot(
+                        "Baseline",
+                        &today_ymd(),
+                        &sched,
+                    ));
                     self.set_status("Captured baseline from current CPM EF dates", false);
                 }
-                7 => {
+                10 => {
                     self.record_undo_snapshot();
                     self.project.clear_baseline();
+                    self.baseline_snapshot = None;
                     self.set_status("Cleared baseline dates", false);
                 }
-                8 => {
+                11 => {
                     self.record_undo_snapshot();
                     self.project.skip_weekends = !self.project.skip_weekends;
                     self.set_status(
@@ -880,7 +1095,7 @@ impl eframe::App for PlanApp {
                         false,
                     );
                 }
-                9 => {
+                12 => {
                     if let Some(id) = self.selected_task_id {
                         self.record_undo_snapshot();
                         if self.project.delete_task(id) {
@@ -899,6 +1114,9 @@ impl eframe::App for PlanApp {
         self.ensure_cpm();
         let cpm = self.cached_cpm.clone();
         let project_end = cpm.project_end;
+        let (_, sched_report) = self.build_schedule_report();
+        let overallocations = self.detect_resource_overallocations(&sched_report);
+        let cost_summary = self.build_cost_summary();
 
         egui::Panel::top("plan_top").show(ui, |ui| {
             if draw_app_header(
@@ -931,6 +1149,18 @@ impl eframe::App for PlanApp {
                         self.export_pdf_dialog();
                         ui.close();
                     }
+                    if ui.button("Export MS Project XML...").clicked() {
+                        self.export_msp_xml_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Export Formula-Safe CSV...").clicked() {
+                        self.export_csv_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Export iCalendar (.ics)...").clicked() {
+                        self.export_ical_dialog();
+                        ui.close();
+                    }
                 });
                 if ui
                     .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
@@ -948,11 +1178,17 @@ impl eframe::App for PlanApp {
                 if ui.button("Capture Baseline").clicked() {
                     self.record_undo_snapshot();
                     self.project.capture_baseline(&cpm);
+                    self.baseline_snapshot = Some(plan_ops::capture_baseline_snapshot(
+                        "Baseline",
+                        &today_ymd(),
+                        &sched_report,
+                    ));
                     self.set_status("Captured baseline for all scheduled tasks", false);
                 }
                 if ui.small_button("Clear Baseline").clicked() {
                     self.record_undo_snapshot();
                     self.project.clear_baseline();
+                    self.baseline_snapshot = None;
                     self.set_status("Baseline cleared", false);
                 }
                 ui.separator();
@@ -1011,7 +1247,7 @@ impl eframe::App for PlanApp {
                     self.palette_query.clear();
                 }
             });
-            if cpm.has_warnings() {
+            if cpm.has_warnings() || !overallocations.is_empty() {
                 ui.separator();
                 let warn_col = if ui.visuals().dark_mode {
                     egui::Color32::from_rgb(252, 165, 165)
@@ -1020,6 +1256,21 @@ impl eframe::App for PlanApp {
                 };
                 for w in cpm.all_warnings() {
                     ui.colored_label(warn_col, format!("⚠ {w}"));
+                }
+                if !overallocations.is_empty() {
+                    let first = &overallocations[0];
+                    ui.colored_label(
+                        warn_col,
+                        format!(
+                            "⚠ Resource over-allocation ({} conflict day(s)): '{}' at {}% (max {}%) on D{} (tasks {:?})",
+                            overallocations.len(),
+                            first.resource_name,
+                            first.total_pct,
+                            first.max_pct,
+                            first.day,
+                            first.task_ids
+                        ),
+                    );
                 }
             }
         });
@@ -1196,6 +1447,53 @@ impl eframe::App for PlanApp {
                                     if tm.critical { "YES" } else { "no" }
                                 ));
                             }
+                        }
+
+                        ui.separator();
+                        ui.strong("Project Cost Summary (EVM)");
+                        ui.small(format!(
+                            "Planned: ${:.0}  |  Actual: ${:.0}",
+                            cost_summary.total_planned, cost_summary.total_actual
+                        ));
+                        let cpi_txt = cost_summary
+                            .cpi
+                            .map(|c| format!("{c:.2}"))
+                            .unwrap_or_else(|| "—".into());
+                        ui.small(format!(
+                            "EV: ${:.0}  |  CV: ${:.0}  |  CPI: {cpi_txt}",
+                            cost_summary.earned_value, cost_summary.cost_variance
+                        ));
+                        if let Some(ref snap) = self.baseline_snapshot {
+                            let var_rep = plan_ops::compute_baseline_variance(snap, &sched_report);
+                            ui.separator();
+                            ui.strong(format!("Baseline Variance ({})", var_rep.label));
+                            ui.small(format!(
+                                "{} delayed  |  {} ahead  |  {} on track  |  Max slip: {}d",
+                                var_rep.delayed_count,
+                                var_rep.ahead_count,
+                                var_rep.on_track_count,
+                                var_rep.max_slip_days
+                            ));
+                        }
+                        if let Some(cost_entry) = self.task_costs.get_mut(&sel_id) {
+                            ui.separator();
+                            ui.strong("Task Cost");
+                            ui.horizontal(|ui| {
+                                ui.label("Planned $:");
+                                ui.add(
+                                    egui::DragValue::new(&mut cost_entry.0)
+                                        .range(0.0..=1_000_000.0)
+                                        .speed(50.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Actual $:");
+                                ui.add(
+                                    egui::DragValue::new(&mut cost_entry.1)
+                                        .range(0.0..=1_000_000.0)
+                                        .speed(50.0),
+                                );
+                            });
                         }
 
                         ui.separator();

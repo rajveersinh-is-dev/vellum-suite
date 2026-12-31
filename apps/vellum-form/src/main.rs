@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use vellum_core::{
-    ChartKind, ChartSpec, ColorRgba, HistoryStack, SuitePreferences, csv_escape_formula_safe,
+    ChartKind, ChartSpec, ColorRgba, HistoryStack, SuitePreferences,
     interchange::{InterchangeEnvelope, TablePayload, VellumPayload},
     now_iso,
 };
@@ -76,21 +76,6 @@ fn is_valid_date_ymd(s: &str) -> bool {
         _ => return false,
     };
     d <= max_d
-}
-
-fn escape_pdf_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            '\\' => out.push_str("\\\\"),
-            '\r' | '\n' | '\t' => out.push(' '),
-            ' '..='~' => out.push(c),
-            _ => out.push('?'),
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -536,189 +521,18 @@ impl FormProject {
         stats
     }
 
-    /// Exports responses as formula-injection-safe CSV using `csv_escape_formula_safe`.
-    fn export_csv(&self) -> String {
-        let mut headers = self
-            .questions
-            .iter()
-            .map(|q| csv_escape_formula_safe(&q.prompt))
-            .collect::<Vec<_>>();
-        headers.push(csv_escape_formula_safe("Submitted At"));
-        let mut out = headers.join(",");
-        out.push('\n');
-        for (ri, r) in self.responses.iter().enumerate() {
-            let mut cells: Vec<String> = (0..self.questions.len())
-                .map(|ci| csv_escape_formula_safe(r.get(ci).map(String::as_str).unwrap_or("")))
-                .collect();
-            let ts = self
-                .response_timestamps
-                .get(ri)
-                .map(String::as_str)
-                .unwrap_or("");
-            cells.push(csv_escape_formula_safe(ts));
-            out.push_str(&cells.join(","));
-            out.push('\n');
+    fn response_dataset(&self) -> form_ops::ResponseDataset {
+        form_ops::ResponseDataset {
+            title: self.title.clone(),
+            headers: self.questions.iter().map(|q| q.prompt.clone()).collect(),
+            rows: self.responses.clone(),
+            timestamps: self.response_timestamps.clone(),
         }
-        out
     }
 
-    /// Generates a pure-Rust PDF 1.4 summary report with `/Creator (Vellum Form)`,
-    /// per-question stats, response counts, and vector bar charts.
-    /// (Self-contained because `apps/vellum-form/Cargo.toml` does not depend on `vellum-pdf`.)
-    fn export_summary_pdf(&self) -> Vec<u8> {
-        let page_w = 612.0f32;
-        let page_h = 792.0f32;
-        let mut pages: Vec<String> = Vec::new();
-        let mut cmds = String::new();
-        let mut y_top = 48.0f32;
-
-        let push_text = |buf: &mut String, txt: &str, x: f32, yt: f32, bold: bool, sz: f32| {
-            let font = if bold { "F2" } else { "F1" };
-            let y = page_h - yt - sz;
-            let _ = writeln!(
-                buf,
-                "BT 0.10 0.12 0.16 rg /{font} {sz:.1} Tf {x:.1} {y:.1} Td ({}) Tj ET",
-                escape_pdf_str(txt)
-            );
-        };
-
-        push_text(&mut cmds, &self.title, 48.0, y_top, true, 16.0);
-        y_top += 24.0;
-        let meta = format!(
-            "Summary Report  |  {} questions  |  {} responses",
-            self.questions.len(),
-            self.responses.len()
-        );
-        push_text(&mut cmds, &meta, 48.0, y_top, false, 10.0);
-        y_top += 26.0;
-
-        for (qi, q) in self.questions.iter().enumerate() {
-            let stats = self.compute_question_stats(qi);
-            let bar_rows = stats.counts.len().clamp(1, 8);
-            let block_h = 46.0 + bar_rows as f32 * 16.0 + 18.0;
-            if y_top + block_h > page_h - 48.0 {
-                pages.push(std::mem::take(&mut cmds));
-                y_top = 48.0;
-            }
-            let heading = format!("Q{}. {} [{}]", qi + 1, q.prompt, q.kind.label());
-            push_text(&mut cmds, &heading, 48.0, y_top, true, 11.0);
-            y_top += 16.0;
-
-            let mut stat_line = format!(
-                "Completion: {:.0}% ({}/{})",
-                stats.completion_pct, stats.answered, stats.total
-            );
-            if let (Some(mn), Some(mx), Some(av)) =
-                (stats.numeric_min, stats.numeric_max, stats.numeric_avg)
-            {
-                let _ = write!(stat_line, "  |  Min: {mn:.2}  Max: {mx:.2}  Avg: {av:.2}");
-            }
-            push_text(&mut cmds, &stat_line, 48.0, y_top, false, 9.0);
-            y_top += 16.0;
-
-            // Background box for chart
-            let max_v = stats
-                .counts
-                .values()
-                .copied()
-                .fold(0.0f64, f64::max)
-                .max(1.0);
-            let box_h = bar_rows as f32 * 16.0 + 8.0;
-            let box_y = page_h - y_top - box_h;
-            let _ = writeln!(
-                cmds,
-                "0.97 0.98 0.99 rg 48.0 {box_y:.1} 516.0 {box_h:.1} re f"
-            );
-
-            if stats.counts.is_empty() {
-                push_text(
-                    &mut cmds,
-                    "No answers recorded.",
-                    58.0,
-                    y_top + 6.0,
-                    false,
-                    8.5,
-                );
-                y_top += box_h + 14.0;
-            } else {
-                let mut by = y_top + 6.0;
-                for (lbl, val) in stats.counts.iter().take(8) {
-                    let short: String = lbl.chars().take(18).collect();
-                    push_text(&mut cmds, &short, 56.0, by, false, 8.5);
-                    let bw = ((*val / max_v) as f32 * 300.0).max(2.0);
-                    let ry = page_h - by - 10.0;
-                    let _ = writeln!(cmds, "0.63 0.38 0.03 rg 178.0 {ry:.1} {bw:.1} 9.5 re f");
-                    push_text(&mut cmds, &format!("{val:.0}"), 184.0 + bw, by, false, 8.5);
-                    by += 16.0;
-                }
-                y_top += box_h + 14.0;
-            }
-        }
-        pages.push(cmds);
-
-        // Assemble minimal valid PDF 1.4 objects
-        let mut objects: Vec<String> = vec![String::new(), String::new()];
-        objects.push(format!(
-            "<< /Title ({}) /Creator (Vellum Form) /Producer (Vellum Form Pure-Rust PDF 1.4) >>",
-            escape_pdf_str(&self.title)
-        ));
-        // F1 = Helvetica (obj 4), F2 = Helvetica-Bold (obj 5)
-        objects.push(
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
-                .into(),
-        );
-        objects.push(
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
-                .into(),
-        );
-        let mut page_ids = Vec::new();
-        for stream in &pages {
-            let content_id = objects.len() + 1;
-            objects.push(format!(
-                "<< /Length {} >>\nstream\n{}endstream",
-                stream.len(),
-                stream
-            ));
-            let page_id = objects.len() + 1;
-            objects.push(format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.0} {page_h:.0}] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents {content_id} 0 R >>"
-            ));
-            page_ids.push(page_id);
-        }
-        let kids = page_ids
-            .iter()
-            .map(|id| format!("{id} 0 R"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        objects[0] = "<< /Type /Catalog /Pages 2 0 R >>".into();
-        objects[1] = format!(
-            "<< /Type /Pages /Kids [{kids}] /Count {} >>",
-            page_ids.len()
-        );
-
-        let mut pdf = Vec::with_capacity(4096);
-        pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-        let mut offsets = Vec::with_capacity(objects.len());
-        for (i, body) in objects.iter().enumerate() {
-            offsets.push(pdf.len());
-            let obj = format!("{} 0 obj\n{body}\nendobj\n", i + 1);
-            pdf.extend_from_slice(obj.as_bytes());
-        }
-        let xref_pos = pdf.len();
-        pdf.extend_from_slice(
-            format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-        );
-        for off in offsets {
-            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
-        }
-        pdf.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
-        );
-        pdf
+    /// Exports responses as formula-injection-safe CSV via `form_ops::export_responses_csv_safe`.
+    fn export_csv(&self) -> String {
+        form_ops::export_responses_csv_safe(&self.response_dataset())
     }
 }
 
@@ -843,8 +657,14 @@ impl FormApp {
                     self.current_path = Some(p.clone());
                     self.dirty = false;
                     self.prefs.add_recent_file(&p);
-                    let _ = self.prefs.save();
-                    self.set_status(format!("Opened {}", p.display()), false);
+                    if let Err(e) = self.prefs.save() {
+                        self.set_status(
+                            format!("Opened {} (prefs warning: {e})", p.display()),
+                            false,
+                        );
+                    } else {
+                        self.set_status(format!("Opened {}", p.display()), false);
+                    }
                 }
                 Err(e) => self.set_status(format!("Open failed: {e}"), true),
             }
@@ -864,8 +684,14 @@ impl FormApp {
                     self.history.mark_saved();
                     self.dirty = false;
                     self.prefs.add_recent_file(&p);
-                    let _ = self.prefs.save();
-                    self.set_status(format!("Saved {}", p.display()), false);
+                    if let Err(e) = self.prefs.save() {
+                        self.set_status(
+                            format!("Saved {} (prefs warning: {e})", p.display()),
+                            false,
+                        );
+                    } else {
+                        self.set_status(format!("Saved {}", p.display()), false);
+                    }
                 }
                 Err(e) => self.set_status(format!("Save failed: {e}"), true),
             }
@@ -883,11 +709,71 @@ impl FormApp {
         }
     }
 
+    fn import_csv_dialog(&mut self) {
+        if let Some(p) = pick_open_file("CSV", &["csv"]) {
+            match std::fs::read_to_string(&p) {
+                Ok(raw) => {
+                    let expected: Vec<String> = self
+                        .form
+                        .questions
+                        .iter()
+                        .map(|q| q.prompt.clone())
+                        .collect();
+                    match form_ops::import_responses_csv_mapped(&raw, &expected) {
+                        Ok(ds) => {
+                            let count = ds.rows.len();
+                            if count == 0 {
+                                self.set_status("No response rows found in CSV", true);
+                                return;
+                            }
+                            self.record_undo();
+                            let fallback_ts = now_timestamp();
+                            for (ri, row) in ds.rows.into_iter().enumerate() {
+                                let ts = ds
+                                    .timestamps
+                                    .get(ri)
+                                    .filter(|s| !s.trim().is_empty())
+                                    .cloned()
+                                    .unwrap_or_else(|| fallback_ts.clone());
+                                self.form.responses.push(row);
+                                self.form.response_timestamps.push(ts);
+                            }
+                            self.set_status(
+                                format!("Imported {count} response(s) from {}", p.display()),
+                                false,
+                            );
+                        }
+                        Err(e) => self.set_status(format!("CSV import failed: {e}"), true),
+                    }
+                }
+                Err(e) => self.set_status(format!("CSV import failed: {e}"), true),
+            }
+        }
+    }
+
+    fn export_html_dialog(&mut self) {
+        if let Some(p) = pick_save_file("HTML", &["html"], "form.html") {
+            let html = form_ops::export_standalone_html_form(&self.form);
+            match std::fs::write(&p, html) {
+                Ok(()) => self.set_status(
+                    format!("Exported offline HTML form: {}", p.display()),
+                    false,
+                ),
+                Err(e) => self.set_status(format!("HTML export failed: {e}"), true),
+            }
+        }
+    }
+
     fn export_pdf_dialog(&mut self) {
         if let Some(p) = pick_save_file("PDF", &["pdf"], "form_summary.pdf") {
-            match std::fs::write(&p, self.form.export_summary_pdf()) {
-                Ok(()) => self.set_status(format!("Exported PDF summary: {}", p.display()), false),
-                Err(e) => self.set_status(format!("PDF export failed: {e}"), true),
+            match form_ops::export_summary_pdf_via_vellum_pdf(&self.form) {
+                Ok(bytes) => match std::fs::write(&p, bytes) {
+                    Ok(()) => {
+                        self.set_status(format!("Exported PDF summary: {}", p.display()), false)
+                    }
+                    Err(e) => self.set_status(format!("PDF export failed: {e}"), true),
+                },
+                Err(e) => self.set_status(format!("PDF generation failed: {e}"), true),
             }
         }
     }
@@ -961,6 +847,8 @@ impl eframe::App for FormApp {
             ("Save .vfrm", "Ctrl+S"),
             ("Save As .vfrm...", "Ctrl+Shift+S"),
             ("Export Formula-Safe CSV...", ""),
+            ("Import Responses CSV...", ""),
+            ("Export Offline HTML Form...", ""),
             ("Export Summary Report PDF...", ""),
             ("Send Table to Vellum Clipboard", ""),
             ("Template: Customer Feedback", ""),
@@ -977,19 +865,21 @@ impl eframe::App for FormApp {
                 1 => self.save_form(false),
                 2 => self.save_form(true),
                 3 => self.export_csv_dialog(),
-                4 => self.export_pdf_dialog(),
-                5 => self.publish_clipboard(),
-                6 => self.load_form(
+                4 => self.import_csv_dialog(),
+                5 => self.export_html_dialog(),
+                6 => self.export_pdf_dialog(),
+                7 => self.publish_clipboard(),
+                8 => self.load_form(
                     FormProject::template_customer_feedback(),
                     "Customer Feedback",
                 ),
-                7 => self.load_form(
+                9 => self.load_form(
                     FormProject::template_event_registration(),
                     "Event Registration",
                 ),
-                8 => self.load_form(FormProject::template_bug_report(), "Bug Report"),
-                9 => self.undo(),
-                10 => self.redo(),
+                10 => self.load_form(FormProject::template_bug_report(), "Bug Report"),
+                11 => self.undo(),
+                12 => self.redo(),
                 _ => {}
             }
         }
@@ -1023,6 +913,14 @@ impl eframe::App for FormApp {
                     ui.separator();
                     if ui.button("Export Formula-Safe CSV...").clicked() {
                         self.export_csv_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Import Responses CSV...").clicked() {
+                        self.import_csv_dialog();
+                        ui.close();
+                    }
+                    if ui.button("Export Offline HTML Form...").clicked() {
+                        self.export_html_dialog();
                         ui.close();
                     }
                     if ui.button("Export PDF Summary Report...").clicked() {
@@ -1110,6 +1008,44 @@ impl eframe::App for FormApp {
                                 .changed()
                             {
                                 self.dirty = true;
+                            }
+                        });
+                        ui.separator();
+
+                        // Visual Branching Graph & Cycle/Unreachable Warnings
+                        let branch_graph = form_ops::build_branching_graph(&self.form);
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong("Branching Logic Graph");
+                                ui.weak(format!(
+                                    "({} nodes, {} edge(s))",
+                                    branch_graph.node_count,
+                                    branch_graph.edges.len()
+                                ));
+                                if branch_graph.warnings.is_empty() {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(22, 163, 74),
+                                        "✓ No cycles or unreachable questions",
+                                    );
+                                }
+                            });
+                            for edge in &branch_graph.edges {
+                                ui.small(format!(
+                                    "  Q{} → Q{} when answer = '{}'",
+                                    edge.from_question + 1,
+                                    edge.to_question + 1,
+                                    edge.condition_equals
+                                ));
+                            }
+                            if !branch_graph.warnings.is_empty() {
+                                let warn_col = if ui.visuals().dark_mode {
+                                    egui::Color32::from_rgb(252, 165, 165)
+                                } else {
+                                    egui::Color32::from_rgb(185, 28, 28)
+                                };
+                                for w in &branch_graph.warnings {
+                                    ui.colored_label(warn_col, format!("⚠ {w}"));
+                                }
                             }
                         });
                         ui.separator();
@@ -1573,7 +1509,7 @@ impl eframe::App for FormApp {
                         }
 
                         ui.separator();
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.strong("Responses");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.resp_search)
@@ -1583,83 +1519,125 @@ impl eframe::App for FormApp {
                             if !self.resp_search.is_empty() && ui.small_button("Clear").clicked() {
                                 self.resp_search.clear();
                             }
+                            ui.separator();
+                            if ui.small_button("Export CSV...").clicked() {
+                                self.export_csv_dialog();
+                            }
+                            if ui.small_button("Import CSV...").clicked() {
+                                self.import_csv_dialog();
+                            }
                         });
 
                         let q_lower = self.resp_search.trim().to_lowercase();
+                        let filtered_indices: Vec<usize> = self
+                            .form
+                            .responses
+                            .iter()
+                            .enumerate()
+                            .filter(|(ri, r)| {
+                                if q_lower.is_empty() {
+                                    return true;
+                                }
+                                let ts = self
+                                    .form
+                                    .response_timestamps
+                                    .get(*ri)
+                                    .map(String::as_str)
+                                    .unwrap_or("—");
+                                r.iter().any(|c| c.to_lowercase().contains(&q_lower))
+                                    || ts.to_lowercase().contains(&q_lower)
+                            })
+                            .map(|(ri, _)| ri)
+                            .collect();
                         let mut start_edit = None;
                         let mut save_edit = false;
                         let mut cancel_edit = false;
                         let mut delete_resp = None;
 
+                        let row_h = 24.0f32;
+                        let total_filtered = filtered_indices.len();
                         egui::ScrollArea::horizontal()
                             .id_salt("form_resp_grid_scroll")
                             .show(ui, |ui| {
-                                egui::Grid::new("form_resp_grid")
-                                    .striped(true)
-                                    .show(ui, |ui| {
-                                        ui.strong("#");
-                                        for q in &self.form.questions {
-                                            ui.strong(&q.prompt);
-                                        }
-                                        ui.strong("Submitted At");
-                                        ui.strong("Actions");
-                                        ui.end_row();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("form_resp_rows_scroll")
+                                    .max_height(320.0)
+                                    .show_viewport(ui, |ui, viewport| {
+                                        let vis = form_ops::visible_response_range(
+                                            total_filtered,
+                                            viewport.top(),
+                                            viewport.height(),
+                                            row_h,
+                                            4,
+                                        );
+                                        ui.add_space(vis.start as f32 * row_h);
+                                        egui::Grid::new("form_resp_grid")
+                                            .striped(true)
+                                            .min_row_height(row_h)
+                                            .show(ui, |ui| {
+                                                ui.strong("#");
+                                                for q in &self.form.questions {
+                                                    ui.strong(&q.prompt);
+                                                }
+                                                ui.strong("Submitted At");
+                                                ui.strong("Actions");
+                                                ui.end_row();
 
-                                        for (ri, r) in self.form.responses.iter().enumerate() {
-                                            let ts = self
-                                                .form
-                                                .response_timestamps
-                                                .get(ri)
-                                                .map(String::as_str)
-                                                .unwrap_or("—");
-                                            if !q_lower.is_empty() {
-                                                let matches_row = r
-                                                    .iter()
-                                                    .any(|c| c.to_lowercase().contains(&q_lower))
-                                                    || ts.to_lowercase().contains(&q_lower);
-                                                if !matches_row {
-                                                    continue;
+                                                for &ri in &filtered_indices[vis.clone()] {
+                                                    let r = &self.form.responses[ri];
+                                                    let ts = self
+                                                        .form
+                                                        .response_timestamps
+                                                        .get(ri)
+                                                        .map(String::as_str)
+                                                        .unwrap_or("—");
+                                                    ui.label(format!("{}", ri + 1));
+                                                    if self.editing_resp_idx == Some(ri) {
+                                                        for ci in 0..self.form.questions.len() {
+                                                            if let Some(cell) =
+                                                                self.editing_resp_buf.get_mut(ci)
+                                                            {
+                                                                ui.add(
+                                                                    egui::TextEdit::singleline(
+                                                                        cell,
+                                                                    )
+                                                                    .desired_width(110.0),
+                                                                );
+                                                            }
+                                                        }
+                                                        ui.small(ts);
+                                                        ui.horizontal(|ui| {
+                                                            if ui.small_button("Save").clicked() {
+                                                                save_edit = true;
+                                                            }
+                                                            if ui.small_button("Cancel").clicked() {
+                                                                cancel_edit = true;
+                                                            }
+                                                        });
+                                                    } else {
+                                                        for ci in 0..self.form.questions.len() {
+                                                            ui.label(
+                                                                r.get(ci)
+                                                                    .map(String::as_str)
+                                                                    .unwrap_or(""),
+                                                            );
+                                                        }
+                                                        ui.small(ts);
+                                                        ui.horizontal(|ui| {
+                                                            if ui.small_button("Edit").clicked() {
+                                                                start_edit = Some(ri);
+                                                            }
+                                                            if ui.small_button("Delete").clicked() {
+                                                                delete_resp = Some(ri);
+                                                            }
+                                                        });
+                                                    }
+                                                    ui.end_row();
                                                 }
-                                            }
-                                            ui.label(format!("{}", ri + 1));
-                                            if self.editing_resp_idx == Some(ri) {
-                                                for ci in 0..self.form.questions.len() {
-                                                    if let Some(cell) =
-                                                        self.editing_resp_buf.get_mut(ci)
-                                                    {
-                                                        ui.add(
-                                                            egui::TextEdit::singleline(cell)
-                                                                .desired_width(110.0),
-                                                        );
-                                                    }
-                                                }
-                                                ui.small(ts);
-                                                ui.horizontal(|ui| {
-                                                    if ui.small_button("Save").clicked() {
-                                                        save_edit = true;
-                                                    }
-                                                    if ui.small_button("Cancel").clicked() {
-                                                        cancel_edit = true;
-                                                    }
-                                                });
-                                            } else {
-                                                for ci in 0..self.form.questions.len() {
-                                                    ui.label(
-                                                        r.get(ci).map(String::as_str).unwrap_or(""),
-                                                    );
-                                                }
-                                                ui.small(ts);
-                                                ui.horizontal(|ui| {
-                                                    if ui.small_button("Edit").clicked() {
-                                                        start_edit = Some(ri);
-                                                    }
-                                                    if ui.small_button("Delete").clicked() {
-                                                        delete_resp = Some(ri);
-                                                    }
-                                                });
-                                            }
-                                            ui.end_row();
-                                        }
+                                            });
+                                        ui.add_space(
+                                            total_filtered.saturating_sub(vis.end) as f32 * row_h,
+                                        );
                                     });
                             });
 
@@ -1868,7 +1846,7 @@ mod tests {
         let csv = form.export_csv();
         assert!(csv.contains("'=cmd()"));
 
-        let pdf = form.export_summary_pdf();
+        let pdf = form_ops::export_summary_pdf_via_vellum_pdf(&form).unwrap();
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.starts_with("%PDF-1.4"));
         assert!(text.contains("/Creator (Vellum Form)"));

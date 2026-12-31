@@ -47,11 +47,15 @@ impl LocalAiConfig {
     /// auto-connects to the endpoint.
     pub fn validate_with_policy(&self, allow_remote: bool) -> Result<()> {
         if let Some(raw) = &self.endpoint {
-            let trimmed = raw.trim();
-            let parsed = parse_http_endpoint(trimmed)?;
+            if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(VellumError::Validation(
+                    "Local AI endpoint cannot contain whitespace or control characters".into(),
+                ));
+            }
+            let parsed = parse_http_endpoint(raw)?;
             if !allow_remote && !parsed.is_loopback() {
                 return Err(VellumError::Security(format!(
-                    "Remote non-loopback local AI endpoint rejected: {trimmed}"
+                    "Remote non-loopback local AI endpoint rejected: {raw}"
                 )));
             }
         }
@@ -79,7 +83,13 @@ impl LocalAiConfig {
 /// Returns `true` if `endpoint` is a valid `http://` or `https://` URL pointing
 /// to a loopback address (`localhost`, `127.0.0.0/8`, or `[::1]`).
 pub fn is_loopback_endpoint(endpoint: &str) -> bool {
-    parse_http_endpoint(endpoint.trim()).is_ok_and(|ep| ep.is_loopback())
+    if endpoint
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    parse_http_endpoint(endpoint).is_ok_and(|ep| ep.is_loopback())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

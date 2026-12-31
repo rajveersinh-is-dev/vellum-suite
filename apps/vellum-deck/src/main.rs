@@ -15,9 +15,9 @@ use vellum_core::{
     interchange::{InterchangeEnvelope, VellumPayload},
 };
 use vellum_deck_engine::{
-    DeckTheme, Presentation, SLIDE_HEIGHT, SLIDE_WIDTH, ShapeKind, Slide, SlideElement,
-    SlideLayout, TransitionKind, arrow_polygon, callout_polygon, content_zones,
-    contrasting_text_color, relative_luminance,
+    AlignMode, DeckTheme, DistributeMode, FindMatch, LayoutPreset, Presentation, SLIDE_HEIGHT,
+    SLIDE_WIDTH, ShapeKind, Slide, SlideElement, SlideLayout, SlideMaster, TransitionKind,
+    arrow_polygon, callout_polygon, content_zones, contrasting_text_color, relative_luminance,
 };
 use vellum_storage::{atomic_write_json, read_json};
 use vellum_ui::{
@@ -495,6 +495,15 @@ struct DeckApp {
     present_mode: bool,
     show_notes: bool,
     present_started: Option<Instant>,
+    presenter: deck_ops::PresenterState,
+    last_present_tick: Option<Instant>,
+    active_master: SlideMaster,
+    find_open: bool,
+    find_query: String,
+    replace_query: String,
+    find_case_sensitive: bool,
+    find_results: Vec<FindMatch>,
+    find_status: String,
     new_bullet: String,
     sel_el: Option<usize>,
     selected_els: Vec<usize>,
@@ -524,6 +533,15 @@ impl DeckApp {
             present_mode: false,
             show_notes: false,
             present_started: None,
+            presenter: deck_ops::PresenterState::new(3),
+            last_present_tick: None,
+            active_master: SlideMaster::default(),
+            find_open: false,
+            find_query: String::new(),
+            replace_query: String::new(),
+            find_case_sensitive: false,
+            find_results: Vec::new(),
+            find_status: String::new(),
             new_bullet: String::new(),
             sel_el: None,
             selected_els: Vec::new(),
@@ -646,12 +664,33 @@ impl DeckApp {
 
     fn enter_present_mode(&mut self) {
         self.present_mode = true;
-        self.present_started = Some(Instant::now());
+        let now = Instant::now();
+        self.present_started = Some(now);
+        self.last_present_tick = Some(now);
+        self.presenter = deck_ops::PresenterState::new(self.deck.slides.len());
+        self.presenter.jump_to(self.deck.active_slide);
+        self.presenter.show_notes = self.show_notes;
     }
 
     fn exit_present_mode(&mut self) {
         self.present_mode = false;
         self.present_started = None;
+        self.last_present_tick = None;
+    }
+
+    fn selected_indices_for_ops(&self) -> Vec<usize> {
+        if !self.selected_els.is_empty() {
+            self.selected_els.clone()
+        } else if let Some(i) = self.sel_el {
+            vec![i]
+        } else {
+            self.deck.slides[self.deck.active_slide]
+                .elements
+                .iter()
+                .enumerate()
+                .map(|(i, _)| i)
+                .collect()
+        }
     }
 
     fn delete_selected_shapes(&mut self) {
@@ -925,35 +964,45 @@ impl DeckApp {
     }
 
     fn render_present_mode(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.presenter.sync_total(self.deck.slides.len());
+        self.presenter.jump_to(self.deck.active_slide);
+        let now = Instant::now();
+        if let Some(prev) = self.last_present_tick {
+            let dt_ms = now.duration_since(prev).as_millis() as u64;
+            self.presenter.advance_time(dt_ms);
+        }
+        self.last_present_tick = Some(now);
+
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.exit_present_mode();
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::Space))
-            && self.deck.active_slide + 1 < self.deck.slides.len()
+            && self.presenter.go_next()
         {
-            self.deck.active_slide += 1;
+            self.deck.active_slide = self.presenter.current_slide;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && self.deck.active_slide > 0 {
-            self.deck.active_slide -= 1;
+        if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) && self.presenter.go_prev() {
+            self.deck.active_slide = self.presenter.current_slide;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::N)) {
             self.show_notes = !self.show_notes;
+            self.presenter.show_notes = self.show_notes;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::P)) {
+            self.presenter.toggle_pause();
         }
 
-        if self.show_notes {
-            ctx.request_repaint_after(Duration::from_secs(1));
-            let elapsed = self
-                .present_started
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0);
+        if self.presenter.show_notes {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            let timer_str = self.presenter.format_elapsed();
+            let is_paused = self.presenter.paused;
             let next_title = self
-                .deck
-                .slides
-                .get(self.deck.active_slide + 1)
+                .presenter
+                .next_slide(&self.deck.slides)
                 .map(|s| s.title.clone())
                 .unwrap_or_else(|| "(End of presentation)".into());
-            let notes_text = self.deck.slides[self.deck.active_slide].notes.clone();
+            let notes_text = self.presenter.speaker_notes(&self.deck.slides).to_string();
 
             egui::Panel::bottom("presenter_notes_drawer")
                 .resizable(true)
@@ -962,16 +1011,30 @@ impl DeckApp {
                     ui.horizontal(|ui| {
                         ui.strong(format!(
                             "Speaker Notes — Slide {} / {}",
-                            self.deck.active_slide + 1,
-                            self.deck.slides.len()
+                            self.presenter.current_slide + 1,
+                            self.presenter.total_slides
                         ));
                         ui.separator();
                         ui.label(format!("Next: {next_title}"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Hide (N)").clicked() {
                                 self.show_notes = false;
+                                self.presenter.show_notes = false;
                             }
-                            ui.monospace(format!("⏱ {}", format_elapsed(elapsed)));
+                            if ui.small_button("Reset").clicked() {
+                                self.presenter.reset_timer();
+                            }
+                            if ui
+                                .small_button(if is_paused { "Resume (P)" } else { "Pause (P)" })
+                                .clicked()
+                            {
+                                self.presenter.toggle_pause();
+                            }
+                            ui.monospace(if is_paused {
+                                format!("⏸ {timer_str}")
+                            } else {
+                                format!("⏱ {timer_str}")
+                            });
                         });
                     });
                     ui.separator();
@@ -1032,6 +1095,10 @@ impl DeckApp {
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O)) {
             self.open_any();
+            return;
+        }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            self.find_open = true;
             return;
         }
         if ctx.egui_wants_keyboard_input() {
@@ -1835,6 +1902,7 @@ impl eframe::App for DeckApp {
             ("Export PDF", ""),
             ("Export Handout PDF", ""),
             ("Toggle Grid Snap", ""),
+            ("Edit: Find & Replace", "Ctrl+F"),
         ];
         if let Some(i) =
             draw_command_palette(&ctx, &mut self.palette_open, &mut self.palette_query, &cmds)
@@ -1857,6 +1925,7 @@ impl eframe::App for DeckApp {
                         "Grid snap disabled".into()
                     };
                 }
+                10 => self.find_open = true,
                 _ => {}
             }
         }
@@ -1980,19 +2049,86 @@ impl eframe::App for DeckApp {
                 }
                 if ui.small_button("Align L").clicked() {
                     self.push_undo();
-                    let sel = self.active_selection_slice().map(|s| s.to_vec());
-                    self.deck.slides[self.deck.active_slide].align_selected_left(sel.as_deref());
+                    let sel = self.selected_indices_for_ops();
+                    let n = deck_ops::align_selected(
+                        &mut self.deck.slides[self.deck.active_slide],
+                        &sel,
+                        AlignMode::Left,
+                    );
+                    self.status = format!("Aligned {n} shape(s) Left");
                 }
                 if ui.small_button("Align C").clicked() {
                     self.push_undo();
-                    let sel = self.active_selection_slice().map(|s| s.to_vec());
-                    self.deck.slides[self.deck.active_slide].align_selected_center(sel.as_deref());
+                    let sel = self.selected_indices_for_ops();
+                    let n = deck_ops::align_selected(
+                        &mut self.deck.slides[self.deck.active_slide],
+                        &sel,
+                        AlignMode::CenterH,
+                    );
+                    self.status = format!("Aligned {n} shape(s) Center");
+                }
+                if ui.small_button("Align R").clicked() {
+                    self.push_undo();
+                    let sel = self.selected_indices_for_ops();
+                    let n = deck_ops::align_selected(
+                        &mut self.deck.slides[self.deck.active_slide],
+                        &sel,
+                        AlignMode::Right,
+                    );
+                    self.status = format!("Aligned {n} shape(s) Right");
+                }
+                if ui.small_button("Align T").clicked() {
+                    self.push_undo();
+                    let sel = self.selected_indices_for_ops();
+                    let n = deck_ops::align_selected(
+                        &mut self.deck.slides[self.deck.active_slide],
+                        &sel,
+                        AlignMode::Top,
+                    );
+                    self.status = format!("Aligned {n} shape(s) Top");
+                }
+                if ui.small_button("Align M").clicked() {
+                    self.push_undo();
+                    let sel = self.selected_indices_for_ops();
+                    let n = deck_ops::align_selected(
+                        &mut self.deck.slides[self.deck.active_slide],
+                        &sel,
+                        AlignMode::MiddleV,
+                    );
+                    self.status = format!("Aligned {n} shape(s) Middle");
+                }
+                if ui.small_button("Align B").clicked() {
+                    self.push_undo();
+                    let sel = self.selected_indices_for_ops();
+                    let n = deck_ops::align_selected(
+                        &mut self.deck.slides[self.deck.active_slide],
+                        &sel,
+                        AlignMode::Bottom,
+                    );
+                    self.status = format!("Aligned {n} shape(s) Bottom");
                 }
                 if ui.small_button("Dist H").clicked() {
                     self.push_undo();
-                    let sel = self.active_selection_slice().map(|s| s.to_vec());
-                    self.deck.slides[self.deck.active_slide]
-                        .distribute_selected_horizontally(sel.as_deref());
+                    let sel = self.selected_indices_for_ops();
+                    let n = deck_ops::distribute_selected(
+                        &mut self.deck.slides[self.deck.active_slide],
+                        &sel,
+                        DistributeMode::Horizontal,
+                    );
+                    self.status = format!("Distributed {n} shape(s) horizontally");
+                }
+                if ui.small_button("Dist V").clicked() {
+                    self.push_undo();
+                    let sel = self.selected_indices_for_ops();
+                    let n = deck_ops::distribute_selected(
+                        &mut self.deck.slides[self.deck.active_slide],
+                        &sel,
+                        DistributeMode::Vertical,
+                    );
+                    self.status = format!("Distributed {n} shape(s) vertically");
+                }
+                if ui.small_button("Find").clicked() {
+                    self.find_open = !self.find_open;
                 }
                 if self.selected_els.len() >= 2 && ui.small_button("Group").clicked() {
                     self.push_undo();
@@ -2135,6 +2271,51 @@ impl eframe::App for DeckApp {
                         .bullets
                         .push("New bullet point".into());
                 }
+                ui.label("Preset:");
+                egui::ComboBox::from_id_salt("slide_layout_preset")
+                    .selected_text("Apply Preset")
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for preset in LayoutPreset::ALL {
+                            if ui.selectable_label(false, preset.label()).clicked() {
+                                self.push_undo();
+                                if deck_ops::apply_preset_to_active_slide(
+                                    &mut self.deck,
+                                    preset,
+                                    &self.active_master,
+                                ) {
+                                    self.status =
+                                        format!("Applied layout preset '{}'", preset.label());
+                                }
+                            }
+                        }
+                    });
+                ui.label("Master:");
+                let cur_master_name = self.active_master.name.clone();
+                egui::ComboBox::from_id_salt("slide_master_sel")
+                    .selected_text(&cur_master_name)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            SlideMaster::default(),
+                            SlideMaster::midnight(),
+                            SlideMaster::amber_studio(),
+                        ] {
+                            let is_cur = cur_master_name == m.name;
+                            if ui.selectable_label(is_cur, &m.name).clicked() {
+                                self.active_master = m;
+                            }
+                        }
+                    });
+                if ui.small_button("Apply Master").clicked() {
+                    self.push_undo();
+                    deck_ops::apply_master_to_deck(&mut self.deck, &self.active_master);
+                    self.status = format!(
+                        "Applied master '{}' to {} slide(s)",
+                        self.active_master.name,
+                        self.deck.slides.len()
+                    );
+                }
                 ui.weak("960×540 canvas");
             });
             if layout_changed {
@@ -2171,6 +2352,89 @@ impl eframe::App for DeckApp {
                 self.dirty = true;
             }
         });
+
+        if self.find_open {
+            let mut open = self.find_open;
+            let mut do_find = false;
+            let mut do_replace = false;
+            let mut jump_slide: Option<usize> = None;
+            egui::Window::new("Find & Replace")
+                .open(&mut open)
+                .default_width(380.0)
+                .resizable(true)
+                .show(&ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Find:");
+                        ui.text_edit_singleline(&mut self.find_query);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Replace:");
+                        ui.text_edit_singleline(&mut self.replace_query);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.find_case_sensitive, "Case sensitive");
+                        if ui.button("Find All").clicked() {
+                            do_find = true;
+                        }
+                        if ui.button("Replace All").clicked() {
+                            do_replace = true;
+                        }
+                    });
+                    if !self.find_status.is_empty() {
+                        ui.small(&self.find_status);
+                    }
+                    if !self.find_results.is_empty() {
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(160.0)
+                            .show(ui, |ui| {
+                                for m in &self.find_results {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!(
+                                            "Slide {} ({:?}, {} match{})",
+                                            m.slide_index + 1,
+                                            m.location,
+                                            m.count,
+                                            if m.count == 1 { "" } else { "es" }
+                                        ));
+                                        if ui.small_button("Go").clicked() {
+                                            jump_slide = Some(m.slide_index);
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                });
+            self.find_open = open;
+            if do_find {
+                self.find_results =
+                    deck_ops::search_deck(&self.deck, &self.find_query, self.find_case_sensitive);
+                self.find_status = format!("{} match location(s) found", self.find_results.len());
+            }
+            if do_replace && !self.find_query.is_empty() {
+                self.push_undo();
+                let summary = deck_ops::replace_all_in_deck(
+                    &mut self.deck,
+                    &self.find_query,
+                    &self.replace_query,
+                    self.find_case_sensitive,
+                );
+                self.find_status = format!(
+                    "Replaced {} occurrence(s) across {} slide(s)",
+                    summary.total_replacements, summary.slides_affected
+                );
+                self.status = self.find_status.clone();
+                self.find_results =
+                    deck_ops::search_deck(&self.deck, &self.find_query, self.find_case_sensitive);
+            }
+            if let Some(si) = jump_slide
+                && si < self.deck.slides.len()
+            {
+                self.deck.active_slide = si;
+                self.clear_selection();
+                self.status = format!("Jumped to Slide {}", si + 1);
+            }
+        }
     }
 }
 

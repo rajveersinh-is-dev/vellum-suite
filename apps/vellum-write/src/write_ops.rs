@@ -82,11 +82,13 @@ pub fn apply_span_style_range(
         return;
     }
 
+    let total_chars = para.effective_text().chars().count();
+    if total_chars == 0 || start_char >= total_chars {
+        return;
+    }
+
     if let SpanStyleToggle::Strikethrough(v) = toggle {
-        let total = para.effective_text().chars().count();
-        if total > 0 && start_char < total {
-            para.strikethrough = v;
-        }
+        para.strikethrough = v;
         return;
     }
 

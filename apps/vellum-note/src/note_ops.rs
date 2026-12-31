@@ -922,7 +922,7 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
     }
     let cleaned = cleaned.replace("..", "_");
     let cleaned = cleaned.trim_matches(['.', ' ']).to_string();
-    let mut safe = if cleaned.is_empty() {
+    let mut safe = if cleaned.is_empty() || cleaned.chars().all(|c| c == '_' || c == '.') {
         "attachment".to_string()
     } else {
         cleaned

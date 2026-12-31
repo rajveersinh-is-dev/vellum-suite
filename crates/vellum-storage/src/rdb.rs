@@ -1615,8 +1615,16 @@ impl Database {
             let on_cond = after_on[..cond_end].trim();
             let eq_pos = find_op_outside_quotes(on_cond, "=")
                 .ok_or_else(|| VellumError::Database("JOIN ON must use '='".into()))?;
-            let lhs_clean = on_cond[..eq_pos].trim().to_ascii_lowercase();
-            let rhs_clean = on_cond[eq_pos + 1..].trim().to_ascii_lowercase();
+            let unquote_qual = |s: &str| -> String {
+                s.trim()
+                    .split('.')
+                    .map(|part| part.trim().trim_matches(['"', '`']))
+                    .collect::<Vec<_>>()
+                    .join(".")
+                    .to_ascii_lowercase()
+            };
+            let lhs_clean = unquote_qual(&on_cond[..eq_pos]);
+            let rhs_clean = unquote_qual(&on_cond[eq_pos + 1..]);
 
             let jt_qual_prefix = join_alias
                 .as_deref()
