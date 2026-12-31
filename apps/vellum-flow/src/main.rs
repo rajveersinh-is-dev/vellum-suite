@@ -1748,7 +1748,7 @@ impl eframe::App for FlowApp {
         self.handle_shortcuts(&ctx);
         self.handle_command_palette(&ctx);
 
-        egui::Panel::top("flow_top").show_inside(ui, |ui| {
+        egui::Panel::top("flow_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Flow",
@@ -1914,7 +1914,7 @@ impl eframe::App for FlowApp {
             });
         });
 
-        egui::Panel::bottom("flow_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("flow_bottom").show(ui, |ui| {
             draw_status_bar(
                 ui,
                 &self.status,
@@ -1930,7 +1930,7 @@ impl eframe::App for FlowApp {
 
         egui::Panel::right("flow_props")
             .default_size(268.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Diagram");
                     ui.horizontal(|ui| {
@@ -2161,7 +2161,7 @@ impl eframe::App for FlowApp {
                 });
             });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let zoom = self.zoom;
             let snap_grid = self.snap_grid;
             let (_, _, max_x, max_y) = self.diag.bounds();
@@ -2281,7 +2281,7 @@ impl eframe::App for FlowApp {
                         let hresp = ui
                             .interact(
                                 handle_rect.expand(3.0),
-                                egui::Id::new(("flow_rsz", n.id)),
+                                egui::Id::unique(("flow_rsz", n.id)),
                                 egui::Sense::drag(),
                             )
                             .on_hover_cursor(egui::CursorIcon::ResizeSouthEast);
@@ -2296,7 +2296,7 @@ impl eframe::App for FlowApp {
 
                     let resp = ui.interact(
                         nr,
-                        egui::Id::new(("flow_node", n.id)),
+                        egui::Id::unique(("flow_node", n.id)),
                         egui::Sense::click_and_drag(),
                     );
                     if resp.clicked() {

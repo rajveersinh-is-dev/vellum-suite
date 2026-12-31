@@ -955,7 +955,7 @@ impl DeckApp {
             egui::Panel::bottom("presenter_notes_drawer")
                 .resizable(true)
                 .default_size(145.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.strong(format!(
                             "Speaker Notes — Slide {} / {}",
@@ -984,7 +984,7 @@ impl DeckApp {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(10, 12, 16)))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 let avail = ui.available_rect_before_wrap();
                 let xf = CanvasTransform::fit(avail, 16.0);
                 let slide = &self.deck.slides[self.deck.active_slide];
@@ -1330,7 +1330,7 @@ impl DeckApp {
         // Background click clears selection.
         let bg_resp = ui.interact(
             xf.rect,
-            egui::Id::new("deck_canvas_bg"),
+            egui::Id::unique("deck_canvas_bg"),
             egui::Sense::click(),
         );
         if bg_resp.clicked() {
@@ -1629,7 +1629,7 @@ impl DeckApp {
             let is_selected = self.selected_els.contains(&ei) || self.sel_el == Some(ei);
             let resp = ui.interact(
                 er,
-                egui::Id::new(("deck_el", el.id)),
+                egui::Id::unique(("deck_el", el.id)),
                 egui::Sense::click_and_drag(),
             );
             if resp.clicked() {
@@ -1774,7 +1774,7 @@ impl DeckApp {
             let hresp = ui
                 .interact(
                     hrect,
-                    egui::Id::new(("deck_el_resize", el_id)),
+                    egui::Id::unique(("deck_el_resize", el_id)),
                     egui::Sense::drag(),
                 )
                 .on_hover_cursor(egui::CursorIcon::ResizeSouthEast);
@@ -1860,7 +1860,7 @@ impl eframe::App for DeckApp {
 
         self.handle_editor_shortcuts(&ctx);
 
-        egui::Panel::top("deck_top").show_inside(ui, |ui| {
+        egui::Panel::top("deck_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Deck",
@@ -2031,7 +2031,7 @@ impl eframe::App for DeckApp {
             });
         });
 
-        egui::Panel::bottom("deck_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("deck_bottom").show(ui, |ui| {
             draw_status_bar(
                 ui,
                 &self.status,
@@ -2048,7 +2048,7 @@ impl eframe::App for DeckApp {
 
         egui::Panel::left("deck_slides")
             .default_size(185.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.heading("Slides");
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for i in 0..self.deck.slides.len() {
@@ -2090,13 +2090,13 @@ impl eframe::App for DeckApp {
         egui::Panel::right("deck_inspector")
             .default_size(225.0)
             .min_size(190.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.render_inspector(ui, accent);
                 });
             });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let mut cur_layout = self.deck.slides[self.deck.active_slide].layout;
             let mut cur_trans = self.deck.slides[self.deck.active_slide].transition;
             let mut layout_changed = false;

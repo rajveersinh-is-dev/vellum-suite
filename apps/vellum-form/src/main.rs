@@ -992,7 +992,7 @@ impl eframe::App for FormApp {
             }
         }
 
-        egui::Panel::top("form_top").show_inside(ui, |ui| {
+        egui::Panel::top("form_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Form",
@@ -1074,7 +1074,7 @@ impl eframe::App for FormApp {
             });
         });
 
-        egui::Panel::bottom("form_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("form_bottom").show(ui, |ui| {
             let left = if self.status_is_error {
                 format!("Error: {}", self.status)
             } else {
@@ -1091,7 +1091,7 @@ impl eframe::App for FormApp {
             );
         });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| match self.tab {
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
             0 => {
                 self.sync_vectors();
                 egui::ScrollArea::vertical()

@@ -735,7 +735,7 @@ impl eframe::App for GridApp {
 
         self.handle_shortcuts(&ctx);
 
-        egui::Panel::top("grid_top").show_inside(ui, |ui| {
+        egui::Panel::top("grid_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Grid",
@@ -911,7 +911,7 @@ impl eframe::App for GridApp {
             });
         });
 
-        egui::Panel::bottom("grid_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("grid_bottom").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for i in 0..self.wb.sheets.len() {
                     let active = i == self.wb.active_sheet;
@@ -1048,7 +1048,7 @@ impl eframe::App for GridApp {
         if self.show_chart || self.show_pivot {
             egui::Panel::right("grid_side")
                 .default_size(300.0)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     if self.show_chart {
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut self.chart_kind, ChartKind::Bar, "Bar");
@@ -1199,7 +1199,7 @@ impl eframe::App for GridApp {
         let mut cancel_inline = false;
         let accent_c32 = to_egui_color(accent);
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let dark = self.prefs.theme == ThemeMode::Dark;
             let header_bg = if dark {
                 egui::Color32::from_rgb(36, 48, 42)

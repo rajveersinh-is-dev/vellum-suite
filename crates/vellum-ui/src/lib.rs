@@ -217,7 +217,7 @@ pub fn draw_command_palette(
         }
     }
 
-    let state_id = egui::Id::new("vellum_cmd_palette_state");
+    let state_id = egui::Id::unique("vellum_cmd_palette_state");
     let mut state = ctx.data_mut(|d| {
         d.get_temp::<CommandPaletteState>(state_id)
             .unwrap_or_default()
@@ -287,7 +287,7 @@ pub fn draw_command_palette(
     let screen_rect = ctx.content_rect();
     let dark = ctx.global_style().visuals.dark_mode;
     let backdrop_alpha = if dark { 115 } else { 70 };
-    let backdrop_resp = egui::Area::new(egui::Id::new("vellum_cmd_palette_backdrop"))
+    let backdrop_resp = egui::Area::new(egui::Id::unique("vellum_cmd_palette_backdrop"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen_rect.min)
         .constrain(false)

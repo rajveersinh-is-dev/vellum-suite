@@ -1238,7 +1238,7 @@ impl eframe::App for PressApp {
         self.handle_shortcuts(&ctx);
         self.handle_command_palette(&ctx);
 
-        egui::Panel::top("press_top").show_inside(ui, |ui| {
+        egui::Panel::top("press_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Press",
@@ -1483,7 +1483,7 @@ impl eframe::App for PressApp {
             });
         });
 
-        egui::Panel::bottom("press_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("press_bottom").show(ui, |ui| {
             let mode = if self.pub_.use_cmyk { "CMYK" } else { "RGB" };
             draw_status_bar(
                 ui,
@@ -1502,7 +1502,7 @@ impl eframe::App for PressApp {
 
         egui::Panel::right("press_props")
             .default_size(272.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Document");
                     ui.horizontal(|ui| {
@@ -1783,7 +1783,7 @@ impl eframe::App for PressApp {
                 });
             });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let (pw, ph) = self.pub_.page_size.dimensions_pt();
             let bleed = self.pub_.bleed_pt.max(0.0);
             let zoom = self.zoom;
@@ -1923,7 +1923,7 @@ impl eframe::App for PressApp {
                             let hresp = ui
                                 .interact(
                                     handle_rect.expand(3.0),
-                                    egui::Id::new(("press_rsz", f.id)),
+                                    egui::Id::unique(("press_rsz", f.id)),
                                     egui::Sense::drag(),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::ResizeSouthEast);
@@ -1938,7 +1938,7 @@ impl eframe::App for PressApp {
 
                         let resp = ui.interact(
                             fr,
-                            egui::Id::new(("press_f", f.id)),
+                            egui::Id::unique(("press_f", f.id)),
                             egui::Sense::click_and_drag(),
                         );
                         if resp.clicked() {

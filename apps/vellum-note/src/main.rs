@@ -704,7 +704,7 @@ impl eframe::App for NoteApp {
             }
         }
 
-        egui::Panel::top("note_top").show_inside(ui, |ui| {
+        egui::Panel::top("note_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Note",
@@ -791,7 +791,7 @@ impl eframe::App for NoteApp {
         // Rebuild cached inverted index, tags, and links only when invalidated.
         self.ensure_cache();
 
-        egui::Panel::bottom("note_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("note_bottom").show(ui, |ui| {
             ui.horizontal(|ui| {
                 draw_toast_or_status(ui, &self.status, self.status_is_error);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -807,7 +807,7 @@ impl eframe::App for NoteApp {
 
         egui::Panel::left("note_sections")
             .default_size(180.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.heading("Sections");
                 let mut delete_sec: Option<usize> = None;
                 for (i, s) in self.nb.sections.iter().enumerate() {
@@ -919,7 +919,7 @@ impl eframe::App for NoteApp {
 
         egui::Panel::left("note_pages")
             .default_size(220.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 if !self.search.trim().is_empty() {
                     ui.heading("Search Results");
                     let hits = self.index.search(&self.search, 25);
@@ -1072,7 +1072,7 @@ impl eframe::App for NoteApp {
                 }
             });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let mut jump_target: Option<(usize, usize)> = None;
             let mut create_link: Option<String> = None;
             let mut page_edited = false;

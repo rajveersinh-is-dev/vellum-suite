@@ -897,7 +897,7 @@ impl eframe::App for PlanApp {
         let cpm = self.cached_cpm.clone();
         let project_end = cpm.project_end;
 
-        egui::Panel::top("plan_top").show_inside(ui, |ui| {
+        egui::Panel::top("plan_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Plan",
@@ -1021,7 +1021,7 @@ impl eframe::App for PlanApp {
             }
         });
 
-        egui::Panel::bottom("plan_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("plan_bottom").show(ui, |ui| {
             let crit_count = cpm.timings.values().filter(|t| t.critical).count();
             let end_cal = self.project.calendar_date_for_day(project_end);
             let left = if self.status_is_error {
@@ -1044,7 +1044,7 @@ impl eframe::App for PlanApp {
         egui::Panel::right("plan_editor")
             .resizable(true)
             .default_size(270.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.heading("Task Editor");
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -1227,7 +1227,7 @@ impl eframe::App for PlanApp {
                     });
             });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let max_baseline = self
                 .project
                 .tasks
@@ -1550,7 +1550,7 @@ impl eframe::App for PlanApp {
                         let resp = ui
                             .interact(
                                 row_rect,
-                                ui.id().with(("plan_row", task.id, ri)),
+                                ui.scope_id().with(("plan_row", task.id, ri)),
                                 egui::Sense::click(),
                             )
                             .on_hover_text(tip);

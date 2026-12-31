@@ -942,7 +942,7 @@ impl eframe::App for BaseApp {
             }
         }
 
-        egui::Panel::top("base_top").show_inside(ui, |ui| {
+        egui::Panel::top("base_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Base",
@@ -1020,7 +1020,7 @@ impl eframe::App for BaseApp {
             });
         });
 
-        egui::Panel::bottom("base_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("base_bottom").show(ui, |ui| {
             ui.horizontal(|ui| {
                 draw_toast_or_status(ui, &self.status, self.status_is_error);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1035,7 +1035,7 @@ impl eframe::App for BaseApp {
 
         egui::Panel::left("base_nav")
             .default_size(205.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.heading("Tables");
                 for name in self.db.unique_table_names() {
                     let selected = self.active_table.as_deref() == Some(name.as_str());
@@ -1101,7 +1101,7 @@ impl eframe::App for BaseApp {
                 }
             });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| match self.tab {
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
             0 => {
                 let Some(tname) = self.active_table.clone() else {
                     ui.weak("Select or create a table from the left sidebar.");

@@ -611,7 +611,7 @@ impl eframe::App for WriteApp {
             self.handle_shortcuts(&ctx);
         }
 
-        egui::Panel::top("write_top").show_inside(ui, |ui| {
+        egui::Panel::top("write_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Write",
@@ -955,7 +955,7 @@ impl eframe::App for WriteApp {
 
         self.ensure_caches();
 
-        egui::Panel::bottom("write_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("write_bottom").show(ui, |ui| {
             draw_status_bar(
                 ui,
                 &self.status,
@@ -974,7 +974,7 @@ impl eframe::App for WriteApp {
         if self.inspector_tab != 0 {
             egui::Panel::right("write_inspector")
                 .default_size(295.0)
-                .show_inside(ui, |ui| match self.inspector_tab {
+                .show(ui, |ui| match self.inspector_tab {
                     1 => {
                         ui.heading("Find & Replace");
                         ui.text_edit_singleline(&mut self.find_query);
@@ -1392,7 +1392,7 @@ impl eframe::App for WriteApp {
                 });
         }
 
-        egui::CentralPanel::default().show_inside(ui, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             let dark_mode = ui.visuals().dark_mode;
             let default_fg = ui.visuals().text_color();
             let strong_fg = ui.visuals().strong_text_color();
@@ -1639,7 +1639,7 @@ impl eframe::App for WriteApp {
                                                 egui::TextEdit::multiline(&mut p.text)
                                                     .desired_width(f32::INFINITY)
                                                     .desired_rows(1)
-                                                    .horizontal_align(halign)
+                                                    .align(halign)
                                                     .layouter(&mut layouter),
                                             )
                                         });

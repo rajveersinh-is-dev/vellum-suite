@@ -854,7 +854,7 @@ impl eframe::App for MailApp {
             }
         }
 
-        egui::Panel::top("mail_top").show_inside(ui, |ui| {
+        egui::Panel::top("mail_top").show(ui, |ui| {
             if draw_app_header(
                 ui,
                 "Vellum Mail",
@@ -935,7 +935,7 @@ impl eframe::App for MailApp {
             });
         });
 
-        egui::Panel::bottom("mail_bottom").show_inside(ui, |ui| {
+        egui::Panel::bottom("mail_bottom").show(ui, |ui| {
             let unread_inbox = self
                 .store
                 .messages
@@ -960,7 +960,7 @@ impl eframe::App for MailApp {
             );
         });
 
-        egui::CentralPanel::default().show_inside(ui, |ui| match self.tab {
+        egui::CentralPanel::default().show(ui, |ui| match self.tab {
             0 => {
                 ui.horizontal_wrapped(|ui| {
                     for &f in FOLDERS {
