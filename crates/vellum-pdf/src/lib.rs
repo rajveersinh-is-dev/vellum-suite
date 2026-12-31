@@ -3,8 +3,9 @@
 //! Type1 fonts with WinAnsiEncoding, vector shapes (rect, rounded rect, circle,
 //! ellipse, polygon, line, dashed line, arrow), CMYK fill/stroke for print-ready
 //! publishing with TrimBox/BleedBox, tables with automatic pagination, embedded
-//! vector charts (bar, horizontal bar, line, pie), headers/footers, and page
-//! numbering.
+//! vector charts (bar, horizontal bar, line, pie), headers/footers, page
+//! numbering, FlateDecode stream compression, RGB/RGBA/JPEG Image XObjects,
+//! document outlines/bookmarks, and clickable link annotations.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -15,6 +16,149 @@ const LETTER_WIDTH_PT: f32 = 612.0;
 const LETTER_HEIGHT_PT: f32 = 792.0;
 const TABLE_BOTTOM_MARGIN_PT: f32 = 24.0;
 const BEZIER_CIRCLE_K: f32 = 0.5523;
+const MAX_IMAGE_DIM: u32 = 16_384;
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Compresses `data` using pure-Rust zlib (`FlateDecode`) for PDF streams.
+pub fn compress_flate(data: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data)?;
+    Ok(encoder.finish()?)
+}
+
+fn build_stream_object(raw: &[u8], extra_dict: &str, try_flate: bool) -> Vec<u8> {
+    let compressed = if try_flate {
+        compress_flate(raw).ok().filter(|c| c.len() < raw.len())
+    } else {
+        None
+    };
+    let (payload, filter) = match compressed.as_deref() {
+        Some(c) => (c, " /Filter /FlateDecode"),
+        None => (raw, ""),
+    };
+    let extra = if extra_dict.is_empty() {
+        String::new()
+    } else {
+        format!(" {extra_dict}")
+    };
+    let header = format!("<< /Length {}{filter}{extra} >>\nstream\n", payload.len());
+    let mut out = Vec::with_capacity(header.len() + payload.len() + 10);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(b"\nendstream");
+    out
+}
+
+#[derive(Debug, Clone)]
+enum PdfImageData {
+    Rgb {
+        width: u32,
+        height: u32,
+        rgb: Vec<u8>,
+        alpha: Option<Vec<u8>>,
+    },
+    Jpeg {
+        width: u32,
+        height: u32,
+        data: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PdfImage {
+    name: String,
+    data: PdfImageData,
+}
+
+#[derive(Debug, Clone)]
+struct PdfBookmark {
+    title: String,
+    page_index: usize,
+    y_top: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LinkTarget {
+    Uri(String),
+    InternalPage(usize),
+}
+
+#[derive(Debug, Clone)]
+struct PdfLink {
+    x: f32,
+    y_top: f32,
+    w: f32,
+    h: f32,
+    target: LinkTarget,
+}
+
+fn validate_image_dims(img_w: u32, img_h: u32, channels: usize) -> Result<usize> {
+    if img_w == 0 || img_h == 0 || img_w > MAX_IMAGE_DIM || img_h > MAX_IMAGE_DIM {
+        return Err(VellumError::Validation(format!(
+            "Invalid image dimensions {img_w}x{img_h} (must be in 1..={MAX_IMAGE_DIM})"
+        )));
+    }
+    let pixels = (img_w as usize)
+        .checked_mul(img_h as usize)
+        .ok_or_else(|| VellumError::Validation("Image dimensions overflow".into()))?;
+    let total = pixels
+        .checked_mul(channels)
+        .ok_or_else(|| VellumError::Validation("Image byte size overflow".into()))?;
+    if total > MAX_IMAGE_BYTES {
+        return Err(VellumError::Validation(format!(
+            "Image byte size {total} exceeds limit {MAX_IMAGE_BYTES}"
+        )));
+    }
+    Ok(total)
+}
+
+fn validate_placement_rect(w: f32, h: f32) -> Result<()> {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return Err(VellumError::Validation(
+            "Rectangle width and height must be finite and positive".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn sanitize_link_target(uri: &str) -> Result<LinkTarget> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(VellumError::Validation("Link URI cannot be empty".into()));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(VellumError::Validation(
+            "Link URI cannot contain control characters".into(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("data:")
+    {
+        return Err(VellumError::Validation(format!(
+            "Disallowed link URI scheme in '{trimmed}'"
+        )));
+    }
+    if let Some(rest) = lower.strip_prefix("#page=") {
+        let page_num: usize = rest.parse().map_err(|_| {
+            VellumError::Validation(format!("Invalid internal page link '{trimmed}'"))
+        })?;
+        if page_num == 0 {
+            return Err(VellumError::Validation(
+                "Internal page link must be >= 1".into(),
+            ));
+        }
+        return Ok(LinkTarget::InternalPage(page_num));
+    }
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    {
+        return Ok(LinkTarget::Uri(trimmed.to_string()));
+    }
+    Err(VellumError::Validation(format!(
+        "Unsupported link URI scheme in '{trimmed}'"
+    )))
+}
 const PIE_PALETTE: [ColorRgba; 10] = [
     ColorRgba::rgb(37, 99, 235),
     ColorRgba::rgb(20, 128, 118),
@@ -344,6 +488,7 @@ pub struct PdfPage {
     pub height_pt: f32,
     bleed_pt: f32,
     commands: String,
+    images: Vec<PdfImage>,
 }
 
 impl PdfPage {
@@ -354,6 +499,7 @@ impl PdfPage {
             height_pt: h,
             bleed_pt: 0.0,
             commands: String::new(),
+            images: Vec::new(),
         }
     }
 
@@ -1272,6 +1418,155 @@ impl PdfPage {
         }
     }
 
+    /// Embeds a raw 24-bit RGB image XObject (3 bytes/pixel) and draws it at
+    /// `(x, y_top, w, h)` in top-left page coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_image_rgb(
+        &mut self,
+        x: f32,
+        y_top: f32,
+        w: f32,
+        h: f32,
+        img_w: u32,
+        img_h: u32,
+        rgb_bytes: &[u8],
+    ) -> Result<()> {
+        validate_placement_rect(w, h)?;
+        let expected = validate_image_dims(img_w, img_h, 3)?;
+        if rgb_bytes.len() != expected {
+            return Err(VellumError::Validation(format!(
+                "RGB byte length mismatch: expected {expected}, got {}",
+                rgb_bytes.len()
+            )));
+        }
+        let name = format!("Im{}", self.images.len() + 1);
+        self.images.push(PdfImage {
+            name: name.clone(),
+            data: PdfImageData::Rgb {
+                width: img_w,
+                height: img_h,
+                rgb: rgb_bytes.to_vec(),
+                alpha: None,
+            },
+        });
+        let px = safe_pt(x);
+        let pw = safe_pt(w);
+        let ph = safe_pt(h);
+        let py = safe_pt(self.height_pt - safe_pt(y_top) - ph);
+        let _ = writeln!(
+            self.commands,
+            "q {} 0 0 {} {} {} cm /{name} Do Q",
+            fmt_pt(pw),
+            fmt_pt(ph),
+            fmt_pt(px),
+            fmt_pt(py)
+        );
+        Ok(())
+    }
+
+    /// Embeds a raw 32-bit RGBA image XObject (4 bytes/pixel) with a separate
+    /// `/SMask` soft-mask alpha stream and draws it at `(x, y_top, w, h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_image_rgba(
+        &mut self,
+        x: f32,
+        y_top: f32,
+        w: f32,
+        h: f32,
+        img_w: u32,
+        img_h: u32,
+        rgba_bytes: &[u8],
+    ) -> Result<()> {
+        validate_placement_rect(w, h)?;
+        let expected = validate_image_dims(img_w, img_h, 4)?;
+        if rgba_bytes.len() != expected {
+            return Err(VellumError::Validation(format!(
+                "RGBA byte length mismatch: expected {expected}, got {}",
+                rgba_bytes.len()
+            )));
+        }
+        let pixel_count = expected / 4;
+        let mut rgb = Vec::with_capacity(pixel_count * 3);
+        let mut alpha = Vec::with_capacity(pixel_count);
+        for chunk in rgba_bytes.chunks_exact(4) {
+            rgb.extend_from_slice(&chunk[..3]);
+            alpha.push(chunk[3]);
+        }
+        let name = format!("Im{}", self.images.len() + 1);
+        self.images.push(PdfImage {
+            name: name.clone(),
+            data: PdfImageData::Rgb {
+                width: img_w,
+                height: img_h,
+                rgb,
+                alpha: Some(alpha),
+            },
+        });
+        let px = safe_pt(x);
+        let pw = safe_pt(w);
+        let ph = safe_pt(h);
+        let py = safe_pt(self.height_pt - safe_pt(y_top) - ph);
+        let _ = writeln!(
+            self.commands,
+            "q {} 0 0 {} {} {} cm /{name} Do Q",
+            fmt_pt(pw),
+            fmt_pt(ph),
+            fmt_pt(px),
+            fmt_pt(py)
+        );
+        Ok(())
+    }
+
+    /// Embeds a JPEG byte stream via `/DCTDecode` pass-through and draws it at
+    /// `(x, y_top, w, h)` in top-left page coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_image_jpeg(
+        &mut self,
+        x: f32,
+        y_top: f32,
+        w: f32,
+        h: f32,
+        img_w: u32,
+        img_h: u32,
+        jpeg_bytes: &[u8],
+    ) -> Result<()> {
+        validate_placement_rect(w, h)?;
+        let _ = validate_image_dims(img_w, img_h, 1)?;
+        if jpeg_bytes.len() < 2 || jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
+            return Err(VellumError::Validation(
+                "Invalid JPEG stream: missing SOI marker".into(),
+            ));
+        }
+        if jpeg_bytes.len() > MAX_IMAGE_BYTES {
+            return Err(VellumError::Validation(format!(
+                "JPEG byte size {} exceeds limit {MAX_IMAGE_BYTES}",
+                jpeg_bytes.len()
+            )));
+        }
+        let name = format!("Im{}", self.images.len() + 1);
+        self.images.push(PdfImage {
+            name: name.clone(),
+            data: PdfImageData::Jpeg {
+                width: img_w,
+                height: img_h,
+                data: jpeg_bytes.to_vec(),
+            },
+        });
+        let px = safe_pt(x);
+        let pw = safe_pt(w);
+        let ph = safe_pt(h);
+        let py = safe_pt(self.height_pt - safe_pt(y_top) - ph);
+        let _ = writeln!(
+            self.commands,
+            "q {} 0 0 {} {} {} cm /{name} Do Q",
+            fmt_pt(pw),
+            fmt_pt(ph),
+            fmt_pt(px),
+            fmt_pt(py)
+        );
+        Ok(())
+    }
+
     pub fn draw_header_footer(
         &mut self,
         header: &str,
@@ -1324,6 +1619,9 @@ pub struct PdfDocument {
     pub keywords: String,
     pub creator: String,
     pub pages: Vec<PdfPage>,
+    compress_streams: bool,
+    bookmarks: Vec<PdfBookmark>,
+    links: Vec<(usize, PdfLink)>,
 }
 
 impl PdfDocument {
@@ -1335,7 +1633,53 @@ impl PdfDocument {
             keywords: String::new(),
             creator: "Vellum Suite".to_string(),
             pages: Vec::new(),
+            compress_streams: false,
+            bookmarks: Vec::new(),
+            links: Vec::new(),
         }
+    }
+
+    /// Enables or disables `FlateDecode` compression for page content streams.
+    /// Defaults to `false` so existing callers receive readable PDF streams;
+    /// embedded RGB/SMask image streams are always compressed when beneficial.
+    pub fn set_compress_streams(&mut self, compress: bool) {
+        self.compress_streams = compress;
+    }
+
+    /// Adds a PDF outline/bookmark pointing to `page_index` at top-left offset `y`.
+    pub fn add_bookmark(&mut self, title: &str, page_index: usize, y: f32) {
+        self.bookmarks.push(PdfBookmark {
+            title: title.to_string(),
+            page_index,
+            y_top: safe_pt(y).max(0.0),
+        });
+    }
+
+    /// Adds a clickable link annotation to `page_index` at `(x, y, w, h)` in
+    /// top-left page coordinates. Allows `https://`, `http://`, `mailto:`, and
+    /// internal `#page=N` targets; rejects disallowed schemes and control chars.
+    pub fn add_link(
+        &mut self,
+        page_index: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uri: &str,
+    ) -> Result<()> {
+        validate_placement_rect(w, h)?;
+        let target = sanitize_link_target(uri)?;
+        self.links.push((
+            page_index,
+            PdfLink {
+                x: safe_pt(x),
+                y_top: safe_pt(y),
+                w: safe_pt(w),
+                h: safe_pt(h),
+                target,
+            },
+        ));
+        Ok(())
     }
 
     pub fn set_subject(&mut self, subject: impl Into<String>) {
@@ -1413,9 +1757,10 @@ impl PdfDocument {
             ));
         }
 
-        let mut objects: Vec<String> = Vec::new();
-        objects.push(String::new());
-        objects.push(String::new());
+        let mut objects: Vec<Vec<u8>> = Vec::new();
+        // Reserve 1: Catalog, 2: Pages
+        objects.push(Vec::new());
+        objects.push(Vec::new());
 
         let mut info = format!(
             "<< /Title ({}) /Author ({}) /Producer (Vellum Suite Pure-Rust PDF 1.4)",
@@ -1432,28 +1777,119 @@ impl PdfDocument {
             let _ = write!(info, " /Creator ({})", escape_pdf_string(&self.creator));
         }
         info.push_str(" >>");
-        objects.push(info);
+        objects.push(info.into_bytes());
 
         let mut font_refs = String::new();
         for (i, font) in PdfFont::all().iter().enumerate() {
             let obj_num = 4 + i;
-            objects.push(format!(
-                "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>",
-                font.base_font()
-            ));
+            objects.push(
+                format!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>",
+                    font.base_font()
+                )
+                .into_bytes(),
+            );
             let _ = write!(font_refs, "/{} {obj_num} 0 R ", font.resource_name());
         }
 
-        let mut page_obj_nums = Vec::new();
-        for page in &self.pages {
+        // Pre-allocate page object numbers so internal `#page=N` links can reference them.
+        let mut page_obj_nums = Vec::with_capacity(self.pages.len());
+        for _ in &self.pages {
+            objects.push(Vec::new());
+            page_obj_nums.push(objects.len());
+        }
+
+        for (page_idx, page) in self.pages.iter().enumerate() {
             let content_obj_num = objects.len() + 1;
-            let len = page.commands.len();
-            objects.push(format!(
-                "<< /Length {len} >>\nstream\n{}endstream",
-                page.commands
+            objects.push(build_stream_object(
+                page.commands.as_bytes(),
+                "",
+                self.compress_streams,
             ));
-            let page_obj_num = objects.len() + 1;
+
+            let mut xobject_refs = String::new();
+            for img in &page.images {
+                match &img.data {
+                    PdfImageData::Rgb {
+                        width,
+                        height,
+                        rgb,
+                        alpha,
+                    } => {
+                        let smask_entry = if let Some(alpha_bytes) = alpha {
+                            let smask_obj_num = objects.len() + 1;
+                            let smask_dict = format!(
+                                "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceGray /BitsPerComponent 8"
+                            );
+                            objects.push(build_stream_object(alpha_bytes, &smask_dict, true));
+                            format!(" /SMask {smask_obj_num} 0 R")
+                        } else {
+                            String::new()
+                        };
+                        let img_obj_num = objects.len() + 1;
+                        let img_dict = format!(
+                            "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8{smask_entry}"
+                        );
+                        objects.push(build_stream_object(rgb, &img_dict, true));
+                        let _ = write!(xobject_refs, "/{} {img_obj_num} 0 R ", img.name);
+                    }
+                    PdfImageData::Jpeg {
+                        width,
+                        height,
+                        data,
+                    } => {
+                        let img_obj_num = objects.len() + 1;
+                        let img_dict = format!(
+                            "/Filter /DCTDecode /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8"
+                        );
+                        objects.push(build_stream_object(data, &img_dict, false));
+                        let _ = write!(xobject_refs, "/{} {img_obj_num} 0 R ", img.name);
+                    }
+                }
+            }
+
             let (pw, ph) = sanitize_page_dims(page.width_pt, page.height_pt);
+            let mut annot_refs = String::new();
+            for (link_page_idx, link) in &self.links {
+                if *link_page_idx != page_idx {
+                    continue;
+                }
+                let x0 = safe_pt(link.x);
+                let x1 = safe_pt(x0 + safe_pt(link.w));
+                let y1 = safe_pt(ph - safe_pt(link.y_top));
+                let y0 = safe_pt(y1 - safe_pt(link.h));
+                let rect = format!(
+                    "[{} {} {} {}]",
+                    fmt_pt(x0),
+                    fmt_pt(y0),
+                    fmt_pt(x1),
+                    fmt_pt(y1)
+                );
+                let annot_dict = match &link.target {
+                    LinkTarget::Uri(uri) => {
+                        let escaped = escape_pdf_string(uri);
+                        format!(
+                            "<< /Type /Annot /Subtype /Link /Rect {rect} /Border [0 0 0] /A << /S /URI /URI ({escaped}) >> >>"
+                        )
+                    }
+                    LinkTarget::InternalPage(target_page_num) => {
+                        if let Some(&target_obj_num) = target_page_num
+                            .checked_sub(1)
+                            .and_then(|i| page_obj_nums.get(i))
+                        {
+                            format!(
+                                "<< /Type /Annot /Subtype /Link /Rect {rect} /Border [0 0 0] /Dest [{target_obj_num} 0 R /Fit] >>"
+                            )
+                        } else {
+                            continue;
+                        }
+                    }
+                };
+                objects.push(annot_dict.into_bytes());
+                let annot_obj_num = objects.len();
+                let _ = write!(annot_refs, "{annot_obj_num} 0 R ");
+            }
+
             let boxes = if page.bleed_pt > 0.0 {
                 let b = safe_pt(page.bleed_pt).min(pw * 0.49).min(ph * 0.49);
                 format!(
@@ -1470,30 +1906,93 @@ impl PdfDocument {
             } else {
                 format!("/MediaBox [0 0 {} {}]", fmt_pt(pw), fmt_pt(ph))
             };
-            objects.push(format!(
-                "<< /Type /Page /Parent 2 0 R {boxes} /Resources << /Font << {font_refs}>> >> /Contents {content_obj_num} 0 R >>"
-            ));
-            page_obj_nums.push(page_obj_num);
+            let xobj_entry = if xobject_refs.is_empty() {
+                String::new()
+            } else {
+                format!(" /XObject << {xobject_refs}>>")
+            };
+            let annots_entry = if annot_refs.is_empty() {
+                String::new()
+            } else {
+                format!(" /Annots [{}]", annot_refs.trim_end())
+            };
+            let page_obj_num = page_obj_nums[page_idx];
+            objects[page_obj_num - 1] = format!(
+                "<< /Type /Page /Parent 2 0 R {boxes} /Resources << /Font << {font_refs}>>{xobj_entry} >>{annots_entry} /Contents {content_obj_num} 0 R >>"
+            )
+            .into_bytes();
         }
+
+        let valid_bookmarks: Vec<&PdfBookmark> = self
+            .bookmarks
+            .iter()
+            .filter(|bm| bm.page_index < self.pages.len())
+            .collect();
+        let outlines_entry = if valid_bookmarks.is_empty() {
+            String::new()
+        } else {
+            objects.push(Vec::new());
+            let outlines_obj_num = objects.len();
+            let mut bm_obj_nums = Vec::with_capacity(valid_bookmarks.len());
+            for _ in &valid_bookmarks {
+                objects.push(Vec::new());
+                bm_obj_nums.push(objects.len());
+            }
+            for (i, bm) in valid_bookmarks.iter().enumerate() {
+                let target_page_obj = page_obj_nums[bm.page_index];
+                let (_, ph) = sanitize_page_dims(
+                    self.pages[bm.page_index].width_pt,
+                    self.pages[bm.page_index].height_pt,
+                );
+                let pdf_y = safe_pt(ph - safe_pt(bm.y_top)).clamp(0.0, ph);
+                let prev_entry = if i > 0 {
+                    format!(" /Prev {} 0 R", bm_obj_nums[i - 1])
+                } else {
+                    String::new()
+                };
+                let next_entry = if i + 1 < bm_obj_nums.len() {
+                    format!(" /Next {} 0 R", bm_obj_nums[i + 1])
+                } else {
+                    String::new()
+                };
+                objects[bm_obj_nums[i] - 1] = format!(
+                    "<< /Title ({}) /Parent {outlines_obj_num} 0 R /Dest [{target_page_obj} 0 R /XYZ null {} null]{prev_entry}{next_entry} >>",
+                    escape_pdf_string(&bm.title),
+                    fmt_pt(pdf_y)
+                )
+                .into_bytes();
+            }
+            objects[outlines_obj_num - 1] = format!(
+                "<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count {} >>",
+                bm_obj_nums[0],
+                bm_obj_nums[bm_obj_nums.len() - 1],
+                bm_obj_nums.len()
+            )
+            .into_bytes();
+            format!(" /Outlines {outlines_obj_num} 0 R")
+        };
 
         let kids = page_obj_nums
             .iter()
             .map(|n| format!("{n} 0 R"))
             .collect::<Vec<_>>()
             .join(" ");
-        objects[0] = "<< /Type /Catalog /Pages 2 0 R >>".to_string();
+        objects[0] = format!("<< /Type /Catalog /Pages 2 0 R{outlines_entry} >>").into_bytes();
         objects[1] = format!(
             "<< /Type /Pages /Kids [{kids}] /Count {} >>",
             page_obj_nums.len()
-        );
+        )
+        .into_bytes();
 
         let mut pdf = Vec::with_capacity(4096);
         pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
         let mut offsets = Vec::with_capacity(objects.len());
         for (idx, body) in objects.iter().enumerate() {
             offsets.push(pdf.len());
-            let obj = format!("{} 0 obj\n{body}\nendobj\n", idx + 1);
-            pdf.extend_from_slice(obj.as_bytes());
+            let header = format!("{} 0 obj\n", idx + 1);
+            pdf.extend_from_slice(header.as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
         }
 
         let xref_offset = pdf.len();
@@ -2014,5 +2513,223 @@ mod tests {
             "unexpected leftover temp files: {entries:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flate_decode_compresses_content_streams_and_matches_length() {
+        use std::io::Read as _;
+
+        let sample = "Vellum PDF FlateDecode stream compression test line. ".repeat(40);
+        let compressed = compress_flate(sample.as_bytes()).unwrap();
+        assert!(compressed.len() < sample.len());
+        let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
+        let mut roundtrip = String::new();
+        decoder.read_to_string(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip, sample);
+
+        let mut doc = PdfDocument::new("Compressed");
+        doc.set_compress_streams(true);
+        let mut p = PdfPage::new(612.0, 792.0);
+        for i in 0..30 {
+            p.draw_text(
+                "Repeated compressible content line",
+                48.0,
+                48.0 + i as f32 * 14.0,
+                PdfFont::Helvetica,
+                10.0,
+                ColorRgba::BLACK,
+            );
+        }
+        let raw_len = p.commands.len();
+        doc.add_page(p);
+
+        let bytes = doc.to_bytes().unwrap();
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("/Filter /FlateDecode"));
+        assert!(bytes.len() < raw_len + 2048);
+
+        let marker = b"/Filter /FlateDecode >>\nstream\n";
+        let pos = bytes
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("expected FlateDecode stream");
+        let stream_start = pos + marker.len();
+        let end_pos = bytes[stream_start..]
+            .windows(b"\nendstream".len())
+            .position(|w| w == b"\nendstream")
+            .expect("expected endstream");
+        let stream_slice = &bytes[stream_start..stream_start + end_pos];
+        let mut dec = flate2::read::ZlibDecoder::new(stream_slice);
+        let mut decoded = String::new();
+        dec.read_to_string(&mut decoded).unwrap();
+        assert!(decoded.contains("(Repeated compressible content line) Tj"));
+    }
+
+    #[test]
+    fn image_xobjects_rgb_rgba_jpeg_and_dimension_guards() {
+        let mut p = PdfPage::new(612.0, 792.0);
+        // 2x2 RGB image
+        let rgb = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+        p.draw_image_rgb(48.0, 48.0, 100.0, 80.0, 2, 2, &rgb)
+            .unwrap();
+        // 2x2 RGBA image (emits /SMask)
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 255, 255, 0, 0,
+        ];
+        p.draw_image_rgba(180.0, 48.0, 100.0, 80.0, 2, 2, &rgba)
+            .unwrap();
+        // Minimal fake JPEG header pass-through
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9];
+        p.draw_image_jpeg(312.0, 48.0, 80.0, 60.0, 16, 16, &jpeg)
+            .unwrap();
+
+        // Guards reject invalid dimensions, byte lengths, placement rects, and bad JPEG magic
+        assert!(p.draw_image_rgb(0.0, 0.0, 10.0, 10.0, 0, 2, &[]).is_err());
+        assert!(
+            p.draw_image_rgb(0.0, 0.0, 10.0, 10.0, MAX_IMAGE_DIM + 1, 1, &[])
+                .is_err()
+        );
+        assert!(
+            p.draw_image_rgb(0.0, 0.0, 10.0, 10.0, 2, 2, &[0; 3])
+                .is_err()
+        );
+        assert!(
+            p.draw_image_rgba(0.0, 0.0, 10.0, 10.0, 2, 2, &[0; 4])
+                .is_err()
+        );
+        assert!(
+            p.draw_image_rgb(0.0, 0.0, f32::NAN, 10.0, 2, 2, &rgb)
+                .is_err()
+        );
+        assert!(
+            p.draw_image_jpeg(0.0, 0.0, 10.0, 10.0, 2, 2, &[0x00, 0x00, 0x00])
+                .is_err()
+        );
+
+        let mut doc = PdfDocument::new("Images");
+        doc.add_page(p);
+        let bytes = doc.to_bytes().unwrap();
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("/XObject << /Im1 "));
+        assert!(pdf.contains("/Im2 "));
+        assert!(pdf.contains("/Im3 "));
+        assert!(pdf.contains("/Subtype /Image"));
+        assert!(pdf.contains("/ColorSpace /DeviceRGB"));
+        assert!(pdf.contains("/ColorSpace /DeviceGray"));
+        assert!(pdf.contains("/SMask "));
+        assert!(pdf.contains("/Filter /DCTDecode"));
+        assert!(pdf.contains("/Im1 Do Q"));
+        assert!(pdf.contains("/Im2 Do Q"));
+        assert!(pdf.contains("/Im3 Do Q"));
+    }
+
+    #[test]
+    fn bookmarks_outlines_tree_and_bounds_handling() {
+        let mut doc = PdfDocument::new("Bookmarked");
+        doc.add_page(PdfPage::new(612.0, 792.0));
+        doc.add_page(PdfPage::new(612.0, 792.0));
+        doc.add_bookmark("Chapter 1", 0, 48.0);
+        doc.add_bookmark("Chapter 2 (Details)", 1, 120.0);
+        doc.add_bookmark("Appendix", 1, 400.0);
+        // Out-of-range page index should be ignored safely
+        doc.add_bookmark("Ignored", 99, 0.0);
+
+        let bytes = doc.to_bytes().unwrap();
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("/Outlines "));
+        assert!(pdf.contains("/Type /Outlines"));
+        assert!(pdf.contains("/Count 3"));
+        assert!(pdf.contains("/Title (Chapter 1)"));
+        assert!(pdf.contains("/Title (Chapter 2 \\(Details\\))"));
+        assert!(pdf.contains("/Title (Appendix)"));
+        assert!(pdf.contains("/Prev "));
+        assert!(pdf.contains("/Next "));
+        assert!(!pdf.contains("/Title (Ignored)"));
+    }
+
+    #[test]
+    fn link_annotations_and_uri_sanitization() {
+        let mut doc = PdfDocument::new("Links");
+        doc.add_page(PdfPage::new(612.0, 792.0));
+        doc.add_page(PdfPage::new(612.0, 792.0));
+
+        doc.add_link(0, 48.0, 48.0, 140.0, 18.0, "https://example.com/a(b)")
+            .unwrap();
+        doc.add_link(0, 48.0, 72.0, 140.0, 18.0, "http://rust-lang.org")
+            .unwrap();
+        doc.add_link(0, 48.0, 96.0, 140.0, 18.0, "mailto:hi@example.com")
+            .unwrap();
+        doc.add_link(0, 48.0, 120.0, 140.0, 18.0, "#page=2")
+            .unwrap();
+
+        // Rejected URIs
+        assert!(
+            doc.add_link(0, 0.0, 0.0, 10.0, 10.0, "javascript:alert(1)")
+                .is_err()
+        );
+        assert!(
+            doc.add_link(0, 0.0, 0.0, 10.0, 10.0, "JavaScript:void(0)")
+                .is_err()
+        );
+        assert!(
+            doc.add_link(0, 0.0, 0.0, 10.0, 10.0, "data:text/html,<script>")
+                .is_err()
+        );
+        assert!(
+            doc.add_link(0, 0.0, 0.0, 10.0, 10.0, "https://example.com/\r\nInject")
+                .is_err()
+        );
+        assert!(
+            doc.add_link(0, 0.0, 0.0, 10.0, 10.0, "https://example.com/\x00null")
+                .is_err()
+        );
+        assert!(doc.add_link(0, 0.0, 0.0, 10.0, 10.0, "#page=0").is_err());
+        assert!(doc.add_link(0, 0.0, 0.0, 10.0, 10.0, "ftp://x").is_err());
+        assert!(doc.add_link(0, 0.0, 0.0, 0.0, 10.0, "https://x").is_err());
+
+        let bytes = doc.to_bytes().unwrap();
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(pdf.contains("/Annots ["));
+        assert!(pdf.contains("/Subtype /Link"));
+        assert!(pdf.contains("/URI (https://example.com/a\\(b\\))"));
+        assert!(pdf.contains("/URI (http://rust-lang.org)"));
+        assert!(pdf.contains("/URI (mailto:hi@example.com)"));
+        assert!(pdf.contains("/Dest ["));
+        assert!(!pdf.contains("javascript:"));
+    }
+
+    #[test]
+    fn panic_resistance_empty_page_huge_coords_and_extreme_unicode() {
+        let mut doc = PdfDocument::new("🔥🚀\u{0000}Title\u{202E}");
+        let mut empty = PdfPage::new(612.0, 792.0);
+        empty.draw_text(
+            "漢字 العربية 😀👨‍👩‍👧‍👦 \u{0007}\u{001B}",
+            1e30,
+            -1e30,
+            PdfFont::Helvetica,
+            1e20,
+            ColorRgba::BLACK,
+        );
+        empty.fill_rect(-1e25, 1e25, 1e25, 1e25, ColorRgba::ACCENT_BLUE);
+        empty.draw_wrapped_text(
+            "😀".repeat(200).as_str(),
+            1e10,
+            -1e10,
+            0.0,
+            PdfFont::TimesRoman,
+            10.0,
+            1.2,
+            ColorRgba::BLACK,
+        );
+        doc.add_page(empty);
+        doc.add_page(PdfPage::new(612.0, 792.0));
+        doc.add_bookmark("🚀🔥 Section", 0, 1e20);
+
+        let bytes = doc.to_bytes().unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.4\n"));
+        assert!(bytes.ends_with(b"%%EOF\n"));
+        let pdf = String::from_utf8_lossy(&bytes);
+        assert!(!pdf.contains("NaN"));
+        assert!(!pdf.contains("inf"));
     }
 }

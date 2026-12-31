@@ -7,3 +7,4 @@ description = "Pure-Rust minimal PDF 1.4 generator for print-ready documents, sp
 
 [dependencies]
 vellum-core.workspace = true
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

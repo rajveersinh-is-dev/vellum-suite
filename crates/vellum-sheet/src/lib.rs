@@ -1,8 +1,11 @@
 //! Vellum Grid spreadsheet engine: sparse cell storage, true incremental
 //! dependency-graph recalculation (only recomputing affected downstream cells),
-//! cycle detection (`#CIRC!`), 50+ Excel-compatible functions (math, stats,
-//! lookup, logical, financial, text, date), data validation, conditional
+//! cycle detection (`#CIRC!`), 150+ Excel-compatible functions (math, trig, stats,
+//! lookup, dynamic arrays, logical, info, financial, text, date/time), row/col
+//! insert/delete with formula reference shifting, data validation, conditional
 //! formatting, pivot aggregation, and XLSX/ODS/CSV/PDF export.
+
+mod functions;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -516,6 +519,208 @@ impl Workbook {
         self.recalculate_all();
     }
 
+    /// Inserts a blank row at `at_row` (0-based) on `sheet_idx`, shifting existing
+    /// cells at `row >= at_row` down by 1 and rewriting formula references across
+    /// all sheets (respecting `$` absolute row anchors).
+    pub fn insert_row(&mut self, sheet_idx: usize, at_row: usize) {
+        if sheet_idx >= self.sheets.len() {
+            return;
+        }
+        let ws = &mut self.sheets[sheet_idx];
+        let old_cells = std::mem::take(&mut ws.cells);
+        for ((r, c), cell) in old_cells {
+            let nr = if r >= at_row { r + 1 } else { r };
+            ws.cells.insert((nr, c), cell);
+        }
+        for (r1, _c1, r2, _c2) in &mut ws.merged_ranges {
+            if *r1 >= at_row {
+                *r1 += 1;
+            }
+            if *r2 >= at_row {
+                *r2 += 1;
+            }
+        }
+        self.shift_all_formulas(sheet_idx, ShiftOp::InsertRow(at_row));
+        self.recalculate_all();
+    }
+
+    /// Deletes row `at_row` (0-based) on `sheet_idx`, shifting cells at
+    /// `row > at_row` up by 1 and rewriting formula references across all sheets
+    /// (turning deleted relative references into `#REF!`).
+    pub fn delete_row(&mut self, sheet_idx: usize, at_row: usize) {
+        if sheet_idx >= self.sheets.len() {
+            return;
+        }
+        let ws = &mut self.sheets[sheet_idx];
+        let old_cells = std::mem::take(&mut ws.cells);
+        for ((r, c), cell) in old_cells {
+            if r == at_row {
+                continue;
+            }
+            let nr = if r > at_row { r - 1 } else { r };
+            ws.cells.insert((nr, c), cell);
+        }
+        ws.merged_ranges.retain_mut(|(r1, _c1, r2, _c2)| {
+            if *r1 == at_row && *r2 == at_row {
+                return false;
+            }
+            if *r1 > at_row {
+                *r1 -= 1;
+            }
+            if *r2 > at_row {
+                *r2 -= 1;
+            }
+            true
+        });
+        self.shift_all_formulas(sheet_idx, ShiftOp::DeleteRow(at_row));
+        self.recalculate_all();
+    }
+
+    /// Inserts a blank column at `at_col` (0-based) on `sheet_idx`, shifting
+    /// existing cells at `col >= at_col` right by 1 and rewriting formula
+    /// references across all sheets (respecting `$` absolute column anchors).
+    pub fn insert_col(&mut self, sheet_idx: usize, at_col: usize) {
+        if sheet_idx >= self.sheets.len() {
+            return;
+        }
+        let ws = &mut self.sheets[sheet_idx];
+        let old_cells = std::mem::take(&mut ws.cells);
+        for ((r, c), cell) in old_cells {
+            let nc = if c >= at_col { c + 1 } else { c };
+            ws.cells.insert((r, nc), cell);
+        }
+        let old_widths = std::mem::take(&mut ws.col_widths);
+        for (c, w) in old_widths {
+            let nc = if c >= at_col { c + 1 } else { c };
+            ws.col_widths.insert(nc, w);
+        }
+        for (_r1, c1, _r2, c2) in &mut ws.merged_ranges {
+            if *c1 >= at_col {
+                *c1 += 1;
+            }
+            if *c2 >= at_col {
+                *c2 += 1;
+            }
+        }
+        for rule in &mut ws.validation_rules {
+            if rule.col >= at_col {
+                rule.col += 1;
+            }
+        }
+        for rule in &mut ws.conditional_rules {
+            if rule.col >= at_col {
+                rule.col += 1;
+            }
+        }
+        self.shift_all_formulas(sheet_idx, ShiftOp::InsertCol(at_col));
+        self.recalculate_all();
+    }
+
+    /// Deletes column `at_col` (0-based) on `sheet_idx`, shifting cells at
+    /// `col > at_col` left by 1 and rewriting formula references across all
+    /// sheets (turning deleted relative references into `#REF!`).
+    pub fn delete_col(&mut self, sheet_idx: usize, at_col: usize) {
+        if sheet_idx >= self.sheets.len() {
+            return;
+        }
+        let ws = &mut self.sheets[sheet_idx];
+        let old_cells = std::mem::take(&mut ws.cells);
+        for ((r, c), cell) in old_cells {
+            if c == at_col {
+                continue;
+            }
+            let nc = if c > at_col { c - 1 } else { c };
+            ws.cells.insert((r, nc), cell);
+        }
+        let old_widths = std::mem::take(&mut ws.col_widths);
+        for (c, w) in old_widths {
+            if c == at_col {
+                continue;
+            }
+            let nc = if c > at_col { c - 1 } else { c };
+            ws.col_widths.insert(nc, w);
+        }
+        ws.merged_ranges.retain_mut(|(_r1, c1, _r2, c2)| {
+            if *c1 == at_col && *c2 == at_col {
+                return false;
+            }
+            if *c1 > at_col {
+                *c1 -= 1;
+            }
+            if *c2 > at_col {
+                *c2 -= 1;
+            }
+            true
+        });
+        ws.validation_rules.retain_mut(|rule| {
+            if rule.col == at_col {
+                return false;
+            }
+            if rule.col > at_col {
+                rule.col -= 1;
+            }
+            true
+        });
+        ws.conditional_rules.retain_mut(|rule| {
+            if rule.col == at_col {
+                return false;
+            }
+            if rule.col > at_col {
+                rule.col -= 1;
+            }
+            true
+        });
+        self.shift_all_formulas(sheet_idx, ShiftOp::DeleteCol(at_col));
+        self.recalculate_all();
+    }
+
+    fn shift_all_formulas(&mut self, target_si: usize, op: ShiftOp) {
+        let sheet_names: Vec<String> = self.sheets.iter().map(|s| s.name.clone()).collect();
+        for (si, ws) in self.sheets.iter_mut().enumerate() {
+            for cell in ws.cells.values_mut() {
+                if let Some(formula) = cell.raw.strip_prefix('=') {
+                    let shifted = shift_formula_refs(formula, &sheet_names, si, target_si, op);
+                    cell.raw = format!("={shifted}");
+                }
+            }
+        }
+        let named_keys: Vec<String> = self.named_ranges.keys().cloned().collect();
+        for key in named_keys {
+            if let Some(expr) = self.named_ranges.get_mut(&key) {
+                *expr = shift_formula_refs(expr, &sheet_names, target_si, target_si, op);
+            }
+        }
+    }
+
+    /// Evaluates a dynamic-array formula (`UNIQUE`, `SORT`, `FILTER`) and returns
+    /// its full 2D spill grid.
+    pub fn eval_formula_array(
+        &self,
+        sheet_idx: usize,
+        formula: &str,
+    ) -> std::result::Result<Vec<Vec<CellValue>>, CellValue> {
+        let e = formula.trim().strip_prefix('=').unwrap_or(formula).trim();
+        let Some(open) = e.find('(') else {
+            return Err(CellValue::Error("#VALUE!".into()));
+        };
+        if open == 0 || !e.ends_with(')') || !matching_outer_parens(&e[open..]) {
+            return Err(CellValue::Error("#VALUE!".into()));
+        }
+        let fname = e[..open].to_ascii_uppercase();
+        let args = split_args(&e[open + 1..e.len() - 1]);
+        let mut cache = HashMap::new();
+        let mut visiting = HashSet::new();
+        functions::eval_dynamic_array(
+            self,
+            sheet_idx,
+            None,
+            &fname,
+            &args,
+            &mut cache,
+            &mut visiting,
+        )
+    }
+
     pub fn get_display(&self, sheet_idx: usize, row: usize, col: usize) -> String {
         self.sheets
             .get(sheet_idx)
@@ -678,7 +883,7 @@ impl Workbook {
         refs
     }
 
-    fn eval_cell_cached(
+    pub(crate) fn eval_cell_cached(
         &self,
         si: usize,
         r: usize,
@@ -697,7 +902,7 @@ impl Workbook {
             None => CellValue::Empty,
             Some(cell) => {
                 if let Some(formula) = cell.raw.strip_prefix('=') {
-                    self.eval_expr(si, formula.trim(), cache, visiting)
+                    self.eval_expr_at(si, Some((r, c)), formula.trim(), cache, visiting)
                 } else {
                     cell.value.clone()
                 }
@@ -708,9 +913,21 @@ impl Workbook {
         val
     }
 
+    #[allow(dead_code)]
     fn eval_expr(
         &self,
         si: usize,
+        expr: &str,
+        cache: &mut HashMap<CellCoord, CellValue>,
+        visiting: &mut HashSet<CellCoord>,
+    ) -> CellValue {
+        self.eval_expr_at(si, None, expr, cache, visiting)
+    }
+
+    pub(crate) fn eval_expr_at(
+        &self,
+        si: usize,
+        cur_pos: Option<(usize, usize)>,
         expr: &str,
         cache: &mut HashMap<CellCoord, CellValue>,
         visiting: &mut HashSet<CellCoord>,
@@ -722,7 +939,7 @@ impl Workbook {
         if let Some(mapped) = self.named_ranges.get(e)
             && mapped.trim() != e
         {
-            return self.eval_expr(si, mapped, cache, visiting);
+            return self.eval_expr_at(si, cur_pos, mapped, cache, visiting);
         }
         if let Ok(n) = e.parse::<f64>()
             && n.is_finite()
@@ -735,6 +952,14 @@ impl Workbook {
         if e.eq_ignore_ascii_case("FALSE") {
             return CellValue::Bool(false);
         }
+        if e.starts_with('#')
+            && matches!(
+                e,
+                "#REF!" | "#DIV/0!" | "#VALUE!" | "#NAME?" | "#N/A" | "#NUM!" | "#CIRC!" | "#CALC!"
+            )
+        {
+            return CellValue::Error(e.to_string());
+        }
         if let Some(lit) = parse_string_literal(e) {
             return CellValue::Text(lit);
         }
@@ -744,14 +969,14 @@ impl Workbook {
             && matching_outer_parens(&e[open..])
             && e[..open]
                 .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
         {
             let fname = e[..open].to_ascii_uppercase();
             let args = split_args(&e[open + 1..e.len() - 1]);
-            return self.eval_function(si, &fname, &args, cache, visiting);
+            return self.eval_function(si, cur_pos, &fname, &args, cache, visiting);
         }
         if e.starts_with('(') && e.ends_with(')') && matching_outer_parens(e) {
-            return self.eval_expr(si, &e[1..e.len() - 1], cache, visiting);
+            return self.eval_expr_at(si, cur_pos, &e[1..e.len() - 1], cache, visiting);
         }
         for (ops, right_assoc) in [
             (&["<=", ">=", "<>", "=", "<", ">"][..], false),
@@ -761,11 +986,11 @@ impl Workbook {
             (&["^"][..], true),
         ] {
             if let Some((lhs, op, rhs)) = split_binary_op(e, ops, right_assoc) {
-                let lv = self.eval_expr(si, lhs, cache, visiting);
+                let lv = self.eval_expr_at(si, cur_pos, lhs, cache, visiting);
                 if matches!(lv, CellValue::Error(_)) {
                     return lv;
                 }
-                let rv = self.eval_expr(si, rhs, cache, visiting);
+                let rv = self.eval_expr_at(si, cur_pos, rhs, cache, visiting);
                 if matches!(rv, CellValue::Error(_)) {
                     return rv;
                 }
@@ -774,7 +999,7 @@ impl Workbook {
         }
         // Unary prefix + / - binds tighter than ^ (Excel convention: =-3^2 == 9).
         if let Some(rest) = e.strip_prefix('-') {
-            let v = self.eval_expr(si, rest, cache, visiting);
+            let v = self.eval_expr_at(si, cur_pos, rest, cache, visiting);
             if matches!(v, CellValue::Error(_)) {
                 return v;
             }
@@ -784,7 +1009,7 @@ impl Workbook {
                 .unwrap_or_else(|| CellValue::Error("#VALUE!".into()));
         }
         if let Some(rest) = e.strip_prefix('+') {
-            let v = self.eval_expr(si, rest, cache, visiting);
+            let v = self.eval_expr_at(si, cur_pos, rest, cache, visiting);
             if matches!(v, CellValue::Error(_)) {
                 return v;
             }
@@ -802,6 +1027,7 @@ impl Workbook {
     fn eval_function(
         &self,
         si: usize,
+        cur_pos: Option<(usize, usize)>,
         name: &str,
         args: &[String],
         cache: &mut HashMap<CellCoord, CellValue>,
@@ -810,7 +1036,7 @@ impl Workbook {
         macro_rules! num_arg {
             ($i:expr, $def:expr) => {
                 args.get($i)
-                    .map(|a| self.eval_expr(si, a, cache, visiting))
+                    .map(|a| self.eval_expr_at(si, cur_pos, a, cache, visiting))
                     .and_then(|v| v.as_f64())
                     .unwrap_or($def)
             };
@@ -818,7 +1044,7 @@ impl Workbook {
         macro_rules! str_arg {
             ($i:expr) => {
                 args.get($i)
-                    .map(|a| self.eval_expr(si, a, cache, visiting).display())
+                    .map(|a| self.eval_expr_at(si, cur_pos, a, cache, visiting).display())
                     .unwrap_or_default()
             };
         }
@@ -870,12 +1096,26 @@ impl Workbook {
                 }
             }
             "SUMPRODUCT" => {
-                if args.len() < 2 {
+                if args.is_empty() {
                     return CellValue::Error("#VALUE!".into());
                 }
-                let a = self.collect_numbers(si, &args[0..1], cache, visiting);
-                let b = self.collect_numbers(si, &args[1..2], cache, visiting);
-                CellValue::Number(a.iter().zip(b.iter()).map(|(x, y)| x * y).sum())
+                let arrays: Vec<Vec<f64>> = args
+                    .iter()
+                    .map(|a| self.collect_numbers(si, std::slice::from_ref(a), cache, visiting))
+                    .collect();
+                let len = arrays[0].len();
+                if arrays.iter().any(|a| a.len() != len) {
+                    return CellValue::Error("#VALUE!".into());
+                }
+                let mut total = 0.0;
+                for i in 0..len {
+                    let mut prod = 1.0;
+                    for a in &arrays {
+                        prod *= a[i];
+                    }
+                    total += prod;
+                }
+                CellValue::Number(total)
             }
             "COUNT" => {
                 CellValue::Number(self.collect_numbers(si, args, cache, visiting).len() as f64)
@@ -1238,21 +1478,25 @@ impl Workbook {
                 let nper = num_arg!(1, 0.0);
                 let pmt = num_arg!(2, 0.0);
                 let pv = num_arg!(3, 0.0);
+                let pmt_type = if num_arg!(4, 0.0) != 0.0 { 1.0 } else { 0.0 };
                 if rate == 0.0 {
                     CellValue::Number(-(pv + pmt * nper))
                 } else {
                     let f = (1.0 + rate).powf(nper);
-                    CellValue::Number(-(pv * f + pmt * (f - 1.0) / rate))
+                    CellValue::Number(-(pv * f + pmt * (1.0 + rate * pmt_type) * (f - 1.0) / rate))
                 }
             }
             "PV" => {
                 let rate = num_arg!(0, 0.0);
                 let nper = num_arg!(1, 0.0);
                 let pmt = num_arg!(2, 0.0);
+                let fv = num_arg!(3, 0.0);
+                let pmt_type = if num_arg!(4, 0.0) != 0.0 { 1.0 } else { 0.0 };
                 if rate == 0.0 {
-                    CellValue::Number(-pmt * nper)
+                    CellValue::Number(-(fv + pmt * nper))
                 } else {
-                    CellValue::Number(-pmt * (1.0 - (1.0 + rate).powf(-nper)) / rate)
+                    let f = (1.0 + rate).powf(nper);
+                    CellValue::Number(-(fv + pmt * (1.0 + rate * pmt_type) * (f - 1.0) / rate) / f)
                 }
             }
             "NPV" => {
@@ -1275,10 +1519,50 @@ impl Workbook {
                     CellValue::Number(v.sqrt())
                 }
             }
-            "INT" | "FLOOR" => unary_num(self, si, args, cache, visiting, f64::floor),
-            "CEIL" | "CEILING" => unary_num(self, si, args, cache, visiting, f64::ceil),
-            "LN" => unary_num(self, si, args, cache, visiting, f64::ln),
-            "LOG" | "LOG10" => unary_num(self, si, args, cache, visiting, f64::log10),
+            "INT" => unary_num(self, si, args, cache, visiting, f64::floor),
+            "FLOOR" => {
+                let v = num_arg!(0, 0.0);
+                let sig = num_arg!(1, 1.0);
+                if sig == 0.0 {
+                    CellValue::Error("#DIV/0!".into())
+                } else {
+                    CellValue::Number((v / sig).floor() * sig)
+                }
+            }
+            "CEIL" | "CEILING" => {
+                let v = num_arg!(0, 0.0);
+                let sig = num_arg!(1, 1.0);
+                if sig == 0.0 {
+                    CellValue::Number(0.0)
+                } else {
+                    CellValue::Number((v / sig).ceil() * sig)
+                }
+            }
+            "LN" => {
+                let v = num_arg!(0, 0.0);
+                if v <= 0.0 {
+                    CellValue::Error("#NUM!".into())
+                } else {
+                    CellValue::Number(v.ln())
+                }
+            }
+            "LOG" => {
+                let v = num_arg!(0, 0.0);
+                let base = num_arg!(1, 10.0);
+                if v <= 0.0 || base <= 0.0 || base == 1.0 {
+                    CellValue::Error("#NUM!".into())
+                } else {
+                    CellValue::Number(v.log(base))
+                }
+            }
+            "LOG10" => {
+                let v = num_arg!(0, 0.0);
+                if v <= 0.0 {
+                    CellValue::Error("#NUM!".into())
+                } else {
+                    CellValue::Number(v.log10())
+                }
+            }
             "EXP" => unary_num(self, si, args, cache, visiting, f64::exp),
             "PI" => CellValue::Number(std::f64::consts::PI),
             "SIGN" => unary_num(self, si, args, cache, visiting, |x| {
@@ -1298,12 +1582,17 @@ impl Workbook {
             "ROUNDUP" => {
                 let v = num_arg!(0, 0.0);
                 let mult = 10f64.powi(num_arg!(1, 0.0) as i32);
-                CellValue::Number((v * mult).ceil() / mult)
+                let res = if v >= 0.0 {
+                    (v * mult).ceil() / mult
+                } else {
+                    (v * mult).floor() / mult
+                };
+                CellValue::Number(res)
             }
             "ROUNDDOWN" => {
                 let v = num_arg!(0, 0.0);
                 let mult = 10f64.powi(num_arg!(1, 0.0) as i32);
-                CellValue::Number((v * mult).floor() / mult)
+                CellValue::Number((v * mult).trunc() / mult)
             }
             "POWER" => CellValue::Number(num_arg!(0, 0.0).powf(num_arg!(1, 1.0))),
             "MOD" => {
@@ -1421,11 +1710,12 @@ impl Workbook {
             "DAY" => parse_iso_date(&str_arg!(0))
                 .map(|(_, _, d)| CellValue::Number(d as f64))
                 .unwrap_or_else(|| CellValue::Error("#VALUE!".into())),
-            _ => CellValue::Error(format!("#NAME? ({name})")),
+            _ => functions::eval_extended_function(self, si, cur_pos, name, args, cache, visiting)
+                .unwrap_or_else(|| CellValue::Error(format!("#NAME? ({name})"))),
         }
     }
 
-    fn collect_values(
+    pub(crate) fn collect_values(
         &self,
         si: usize,
         args: &[String],
@@ -1452,7 +1742,7 @@ impl Workbook {
         out
     }
 
-    fn collect_numbers(
+    pub(crate) fn collect_numbers(
         &self,
         si: usize,
         args: &[String],
@@ -1465,7 +1755,7 @@ impl Workbook {
             .collect()
     }
 
-    fn resolve_ref(&self, current_si: usize, raw: &str) -> Option<CellCoord> {
+    pub(crate) fn resolve_ref(&self, current_si: usize, raw: &str) -> Option<CellCoord> {
         let r = raw.trim().replace('$', "");
         if let Some((sheet_part, cell_part)) = r.split_once('!') {
             let sheet_name = sheet_part.trim_matches('\'');
@@ -1685,7 +1975,195 @@ fn parse_iso_date(s: &str) -> Option<(i32, u32, u32)> {
     ))
 }
 
-fn days_from_ymd(year: i64, month: i64, day: i64) -> i64 {
+#[derive(Debug, Clone, Copy)]
+enum ShiftOp {
+    InsertRow(usize),
+    DeleteRow(usize),
+    InsertCol(usize),
+    DeleteCol(usize),
+}
+
+fn parse_a1_with_abs(addr: &str) -> Option<(bool, usize, bool, usize)> {
+    let bytes = addr.as_bytes();
+    let mut i = 0usize;
+    let abs_col = if bytes.get(i) == Some(&b'$') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let col_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == col_start {
+        return None;
+    }
+    let mut col = 0usize;
+    for &b in &bytes[col_start..i] {
+        col = col * 26 + ((b.to_ascii_uppercase() - b'A') as usize + 1);
+    }
+    let abs_row = if bytes.get(i) == Some(&b'$') {
+        i += 1;
+        true
+    } else {
+        false
+    };
+    let row_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == row_start || i != bytes.len() {
+        return None;
+    }
+    let row_str = std::str::from_utf8(&bytes[row_start..i]).ok()?;
+    let row = row_str.parse::<usize>().ok()?.checked_sub(1)?;
+    Some((abs_col, col.checked_sub(1)?, abs_row, row))
+}
+
+fn format_shifted_ref(abs_col: bool, col: usize, abs_row: bool, row: usize) -> String {
+    let mut out = String::new();
+    if abs_col {
+        out.push('$');
+    }
+    out.push_str(&col_to_a1(col));
+    if abs_row {
+        out.push('$');
+    }
+    out.push_str(&(row + 1).to_string());
+    out
+}
+
+fn shift_single_ref(
+    token: &str,
+    sheet_names: &[String],
+    current_si: usize,
+    target_si: usize,
+    op: ShiftOp,
+) -> Option<String> {
+    let (prefix, ref_si, cell_part) = if let Some((sp, cp)) = token.split_once('!') {
+        let cleaned = sp.trim_matches('\'');
+        let idx = sheet_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(cleaned))?;
+        (format!("{sp}!"), idx, cp)
+    } else {
+        (String::new(), current_si, token)
+    };
+    if ref_si != target_si {
+        return None;
+    }
+    let (abs_col, mut col, abs_row, mut row) = parse_a1_with_abs(cell_part)?;
+    match op {
+        ShiftOp::InsertRow(at) => {
+            if !abs_row && row >= at {
+                row += 1;
+            }
+        }
+        ShiftOp::DeleteRow(at) => {
+            if !abs_row {
+                if row == at {
+                    return Some("#REF!".to_string());
+                }
+                if row > at {
+                    row -= 1;
+                }
+            }
+        }
+        ShiftOp::InsertCol(at) => {
+            if !abs_col && col >= at {
+                col += 1;
+            }
+        }
+        ShiftOp::DeleteCol(at) => {
+            if !abs_col {
+                if col == at {
+                    return Some("#REF!".to_string());
+                }
+                if col > at {
+                    col -= 1;
+                }
+            }
+        }
+    }
+    Some(format!(
+        "{prefix}{}",
+        format_shifted_ref(abs_col, col, abs_row, row)
+    ))
+}
+
+fn shift_formula_refs(
+    formula: &str,
+    sheet_names: &[String],
+    current_si: usize,
+    target_si: usize,
+    op: ShiftOp,
+) -> String {
+    let mut out = String::with_capacity(formula.len() + 8);
+    let chars: Vec<(usize, char)> = formula.char_indices().collect();
+    let mut idx = 0usize;
+    let mut in_str = false;
+
+    while idx < chars.len() {
+        let (byte_pos, ch) = chars[idx];
+        if in_str {
+            out.push(ch);
+            if ch == '"' {
+                if idx + 1 < chars.len() && chars[idx + 1].1 == '"' {
+                    out.push('"');
+                    idx += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            out.push(ch);
+            idx += 1;
+            continue;
+        }
+        let is_tok_char = ch.is_ascii_alphanumeric() || matches!(ch, '$' | '!' | '_' | '\'');
+        if !is_tok_char {
+            out.push(ch);
+            idx += 1;
+            continue;
+        }
+        let start_byte = byte_pos;
+        let mut end_idx = idx;
+        while end_idx < chars.len() {
+            let c = chars[end_idx].1;
+            if c.is_ascii_alphanumeric() || matches!(c, '$' | '!' | '_' | '\'') {
+                end_idx += 1;
+            } else {
+                break;
+            }
+        }
+        let end_byte = if end_idx < chars.len() {
+            chars[end_idx].0
+        } else {
+            formula.len()
+        };
+        let token = &formula[start_byte..end_byte];
+        let followed_by_paren = end_idx < chars.len() && chars[end_idx].1 == '(';
+        let prev_is_dot = idx > 0 && chars[idx - 1].1 == '.';
+
+        if !followed_by_paren && !prev_is_dot {
+            if let Some(shifted) = shift_single_ref(token, sheet_names, current_si, target_si, op) {
+                out.push_str(&shifted);
+                idx = end_idx;
+                continue;
+            }
+        }
+        out.push_str(token);
+        idx = end_idx;
+    }
+    out
+}
+
+pub(crate) fn days_from_ymd(year: i64, month: i64, day: i64) -> i64 {
     // Normalize month (1-based) overflow/underflow into year adjustment.
     let zero_month = month - 1;
     let y = year + zero_month.div_euclid(12);
@@ -1700,7 +2178,7 @@ fn days_from_ymd(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468 + (day - 1)
 }
 
-fn ymd_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn ymd_from_days(z: i64) -> (i64, u32, u32) {
     // Howard Hinnant's days-to-civil algorithm.
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -1774,7 +2252,7 @@ fn parse_string_literal(s: &str) -> Option<String> {
     None
 }
 
-fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
+pub(crate) fn wildcard_match_ci(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.to_lowercase().chars().collect();
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let (mut ti, mut pi) = (0usize, 0usize);
@@ -1922,7 +2400,7 @@ fn is_unary_or_exponent_sign(expr: &str, idx: usize) -> bool {
     false
 }
 
-fn split_binary_op<'a>(
+pub(crate) fn split_binary_op<'a>(
     expr: &'a str,
     ops: &[&'static str],
     right_assoc: bool,
@@ -1976,7 +2454,7 @@ fn split_binary_op<'a>(
     last_match
 }
 
-fn apply_op(lv: &CellValue, op: &str, rv: &CellValue) -> CellValue {
+pub(crate) fn apply_op(lv: &CellValue, op: &str, rv: &CellValue) -> CellValue {
     match op {
         "&" => CellValue::Text(format!("{}{}", lv.display(), rv.display())),
         "=" | "<>" => {
@@ -2261,5 +2739,301 @@ mod tests {
         let pdf = wb.to_pdf();
         assert_eq!(pdf.creator, "Vellum Grid");
         assert!(pdf.pages.len() >= 2);
+    }
+
+    #[test]
+    fn math_trig_and_statistical_parity() {
+        let mut wb = Workbook::new("MathStats");
+        // Math & Trig
+        wb.set_cell(0, 0, 0, "=ROUND(SIN(RADIANS(30)),6)");
+        wb.set_cell(0, 0, 1, "=ROUND(COS(RADIANS(60)),6)");
+        wb.set_cell(0, 0, 2, "=ROUND(TAN(RADIANS(45)),6)");
+        wb.set_cell(0, 0, 3, "=ROUND(DEGREES(ASIN(0.5)),4)");
+        wb.set_cell(0, 0, 4, "=ROUND(DEGREES(ACOS(0.5)),4)");
+        wb.set_cell(0, 0, 5, "=ROUND(DEGREES(ATAN(1)),4)");
+        wb.set_cell(0, 0, 6, "=ROUND(DEGREES(ATAN2(1,1)),4)");
+        wb.set_cell(0, 0, 7, "=SINH(0)+COSH(0)+TANH(0)");
+        wb.set_cell(0, 1, 0, "=QUOTIENT(10,3)");
+        wb.set_cell(0, 1, 1, "=QUOTIENT(10,0)");
+        wb.set_cell(0, 1, 2, "=TRUNC(-3.789,1)");
+        wb.set_cell(0, 1, 3, "=EVEN(3)");
+        wb.set_cell(0, 1, 4, "=ODD(2)");
+        wb.set_cell(0, 1, 5, "=FACT(5)");
+        wb.set_cell(0, 1, 6, "=COMBIN(10,3)");
+        wb.set_cell(0, 1, 7, "=PERMUT(5,2)");
+        wb.set_cell(0, 2, 0, "=GCD(24,36)");
+        wb.set_cell(0, 2, 1, "=LCM(4,6)");
+        wb.set_cell(0, 2, 2, "=MROUND(10,3)");
+        wb.set_cell(0, 2, 3, "=SUMSQ(3,4)");
+        wb.set_cell(0, 2, 4, "=CEILING(2.3,0.5)");
+        wb.set_cell(0, 2, 5, "=FLOOR(2.7,0.5)");
+        wb.set_cell(0, 2, 6, "=LOG(8,2)");
+        wb.set_cell(0, 2, 7, "=ROUNDDOWN(-3.149,2)");
+        wb.set_cell(0, 3, 0, "=ROUNDUP(3.141,2)");
+        wb.set_cell(0, 3, 1, "=RAND()");
+        wb.set_cell(0, 3, 2, "=RANDBETWEEN(5,10)");
+
+        assert_eq!(wb.get_display(0, 0, 0), "0.5");
+        assert_eq!(wb.get_display(0, 0, 1), "0.5");
+        assert_eq!(wb.get_display(0, 0, 2), "1");
+        assert_eq!(wb.get_display(0, 0, 3), "30");
+        assert_eq!(wb.get_display(0, 0, 4), "60");
+        assert_eq!(wb.get_display(0, 0, 5), "45");
+        assert_eq!(wb.get_display(0, 0, 6), "45");
+        assert_eq!(wb.get_display(0, 0, 7), "1");
+        assert_eq!(wb.get_display(0, 1, 0), "3");
+        assert_eq!(wb.get_display(0, 1, 1), "#DIV/0!");
+        assert_eq!(wb.get_display(0, 1, 2), "-3.7");
+        assert_eq!(wb.get_display(0, 1, 3), "4");
+        assert_eq!(wb.get_display(0, 1, 4), "3");
+        assert_eq!(wb.get_display(0, 1, 5), "120");
+        assert_eq!(wb.get_display(0, 1, 6), "120");
+        assert_eq!(wb.get_display(0, 1, 7), "20");
+        assert_eq!(wb.get_display(0, 2, 0), "12");
+        assert_eq!(wb.get_display(0, 2, 1), "12");
+        assert_eq!(wb.get_display(0, 2, 2), "9");
+        assert_eq!(wb.get_display(0, 2, 3), "25");
+        assert_eq!(wb.get_display(0, 2, 4), "2.5");
+        assert_eq!(wb.get_display(0, 2, 5), "2.5");
+        assert_eq!(wb.get_display(0, 2, 6), "3");
+        assert_eq!(wb.get_display(0, 2, 7), "-3.14");
+        assert_eq!(wb.get_display(0, 3, 0), "3.15");
+        let r = wb.sheets[0].cells[&(3, 1)].value.as_f64().unwrap();
+        assert!((0.0..1.0).contains(&r));
+        let rb = wb.sheets[0].cells[&(3, 2)].value.as_f64().unwrap();
+        assert!((5.0..=10.0).contains(&rb));
+
+        // Statistical
+        for (i, v) in [10, 20, 20, 30, 50].iter().enumerate() {
+            wb.set_cell(0, 5 + i, 0, v.to_string());
+        }
+        wb.set_cell(0, 10, 0, "=MEDIAN(A6:A10)");
+        wb.set_cell(0, 10, 1, "=MODE(A6:A10)");
+        wb.set_cell(0, 10, 2, "=VAR.P(A6:A10)");
+        wb.set_cell(0, 10, 3, "=VAR.S(A6:A10)");
+        wb.set_cell(0, 10, 4, "=ROUND(STDEV.P(A6:A10),4)");
+        wb.set_cell(0, 10, 5, "=ROUND(STDEV.S(A6:A10),4)");
+        wb.set_cell(0, 11, 0, "=PERCENTILE.INC(A6:A10,0.75)");
+        wb.set_cell(0, 11, 1, "=QUARTILE.INC(A6:A10,1)");
+        wb.set_cell(0, 11, 2, "=RANK(30,A6:A10)");
+        wb.set_cell(0, 11, 3, "=LARGE(A6:A10,2)");
+        wb.set_cell(0, 11, 4, "=SMALL(A6:A10,2)");
+        wb.set_cell(0, 11, 5, "=AVEDEV(A6:A10)");
+        wb.set_cell(0, 11, 6, "=ROUND(GEOMEAN(4,9),6)");
+        wb.set_cell(0, 11, 7, "=ROUND(HARMEAN(4,12),6)");
+        assert_eq!(wb.get_display(0, 10, 0), "20");
+        assert_eq!(wb.get_display(0, 10, 1), "20");
+        assert_eq!(wb.get_display(0, 10, 2), "184");
+        assert_eq!(wb.get_display(0, 10, 3), "230");
+        assert_eq!(wb.get_display(0, 10, 4), "13.5647");
+        assert_eq!(wb.get_display(0, 10, 5), "15.1658");
+        assert_eq!(wb.get_display(0, 11, 0), "30");
+        assert_eq!(wb.get_display(0, 11, 1), "20");
+        assert_eq!(wb.get_display(0, 11, 2), "2");
+        assert_eq!(wb.get_display(0, 11, 3), "30");
+        assert_eq!(wb.get_display(0, 11, 4), "20");
+        assert_eq!(wb.get_display(0, 11, 5), "11.2");
+        assert_eq!(wb.get_display(0, 11, 6), "6");
+        assert_eq!(wb.get_display(0, 11, 7), "6");
+
+        // Regression
+        for (i, (x, y)) in [(1, 3), (2, 5), (3, 7), (4, 9)].iter().enumerate() {
+            wb.set_cell(0, 12 + i, 0, x.to_string());
+            wb.set_cell(0, 12 + i, 1, y.to_string());
+        }
+        wb.set_cell(0, 16, 0, "=SLOPE(B13:B16,A13:A16)");
+        wb.set_cell(0, 16, 1, "=INTERCEPT(B13:B16,A13:A16)");
+        wb.set_cell(0, 16, 2, "=CORREL(A13:A16,B13:B16)");
+        wb.set_cell(0, 16, 3, "=RSQ(B13:B16,A13:A16)");
+        wb.set_cell(0, 16, 4, "=FORECAST(5,B13:B16,A13:A16)");
+        assert_eq!(wb.get_display(0, 16, 0), "2");
+        assert_eq!(wb.get_display(0, 16, 1), "1");
+        assert_eq!(wb.get_display(0, 16, 2), "1");
+        assert_eq!(wb.get_display(0, 16, 3), "1");
+        assert_eq!(wb.get_display(0, 16, 4), "11");
+    }
+
+    #[test]
+    fn financial_logical_text_date_and_dynamic_arrays() {
+        let mut wb = Workbook::new("FullSuite");
+        // Financial
+        wb.set_cell(0, 0, 0, "=ROUND(FV(0.05,10,-100,-1000),2)");
+        wb.set_cell(0, 0, 1, "=ROUND(PV(0.05,10,-100),2)");
+        wb.set_cell(0, 0, 2, "=ROUND(NPER(0.01,-100,1000),4)");
+        wb.set_cell(0, 0, 3, "=ROUND(RATE(12,-88.84878867834167,1000),4)");
+        wb.set_cell(0, 0, 4, "=ROUND(IPMT(0.01,1,12,-1000),2)");
+        wb.set_cell(0, 0, 5, "=ROUND(PPMT(0.01,1,12,-1000),2)");
+        wb.set_cell(0, 1, 0, "-100");
+        wb.set_cell(0, 1, 1, "60");
+        wb.set_cell(0, 1, 2, "60");
+        wb.set_cell(0, 1, 3, "=ROUND(IRR(A2:C2),4)");
+        wb.set_cell(0, 1, 4, "=SLN(10000,1000,5)");
+        wb.set_cell(0, 1, 5, "=SYD(10000,1000,5,1)");
+        wb.set_cell(0, 1, 6, "=DDB(10000,1000,5,1)");
+        wb.set_cell(0, 1, 7, "=ROUND(EFFECT(0.12,12),4)");
+        assert_eq!(wb.get_display(0, 0, 0), "2886.68");
+        assert_eq!(wb.get_display(0, 0, 1), "772.17");
+        assert_eq!(wb.get_display(0, 0, 2), "10.5886");
+        assert_eq!(wb.get_display(0, 0, 3), "0.01");
+        assert_eq!(wb.get_display(0, 0, 4), "10");
+        assert_eq!(wb.get_display(0, 0, 5), "78.85");
+        assert_eq!(wb.get_display(0, 1, 3), "0.1307");
+        assert_eq!(wb.get_display(0, 1, 4), "1800");
+        assert_eq!(wb.get_display(0, 1, 5), "3000");
+        assert_eq!(wb.get_display(0, 1, 6), "4000");
+        assert_eq!(wb.get_display(0, 1, 7), "0.1268");
+
+        // Logical & Info
+        wb.set_cell(0, 2, 0, "=IFS(FALSE,1,TRUE,2)");
+        wb.set_cell(0, 2, 1, "=SWITCH(2,1,\"one\",2,\"two\",\"other\")");
+        wb.set_cell(0, 2, 2, "=IFNA(NA(),\"fb\")");
+        wb.set_cell(0, 2, 3, "=ISLOGICAL(TRUE)");
+        wb.set_cell(0, 2, 4, "=ISNA(NA())");
+        wb.set_cell(0, 2, 5, "=ISERR(NA())");
+        wb.set_cell(0, 2, 6, "=ISODD(3)");
+        wb.set_cell(0, 2, 7, "=ISEVEN(4)");
+        assert_eq!(wb.get_display(0, 2, 0), "2");
+        assert_eq!(wb.get_display(0, 2, 1), "two");
+        assert_eq!(wb.get_display(0, 2, 2), "fb");
+        assert_eq!(wb.get_display(0, 2, 3), "TRUE");
+        assert_eq!(wb.get_display(0, 2, 4), "TRUE");
+        assert_eq!(wb.get_display(0, 2, 5), "FALSE");
+        assert_eq!(wb.get_display(0, 2, 6), "TRUE");
+        assert_eq!(wb.get_display(0, 2, 7), "TRUE");
+
+        // Text
+        wb.set_cell(0, 3, 0, "=EXACT(\"Abc\",\"abc\")");
+        wb.set_cell(0, 3, 1, "=CHAR(65)&CODE(\"A\")");
+        wb.set_cell(0, 3, 2, "=UNICHAR(8364)&UNICODE(\"€\")");
+        wb.set_cell(0, 3, 3, "=REPT(\"ab\",3)");
+        wb.set_cell(0, 3, 4, "=SEARCH(\"world\",\"Hello World\")");
+        wb.set_cell(0, 3, 5, "=REPLACE(\"abcdef\",2,3,\"XY\")");
+        wb.set_cell(0, 3, 6, "=NUMBERVALUE(\"1.234,56\",\",\",\".\")");
+        wb.set_cell(0, 3, 7, "=DOLLAR(1234.567,2)");
+        wb.set_cell(0, 4, 0, "=FIXED(1234.567,1)");
+        wb.set_cell(0, 4, 1, "=TEXTJOIN(\"-\",TRUE,\"a\",\"\",\"b\",\"c\")");
+        wb.set_cell(0, 4, 2, "=TEXT(0.256,\"0.0%\")");
+        assert_eq!(wb.get_display(0, 3, 0), "FALSE");
+        assert_eq!(wb.get_display(0, 3, 1), "A65");
+        assert_eq!(wb.get_display(0, 3, 2), "€8364");
+        assert_eq!(wb.get_display(0, 3, 3), "ababab");
+        assert_eq!(wb.get_display(0, 3, 4), "7");
+        assert_eq!(wb.get_display(0, 3, 5), "aXYef");
+        assert_eq!(wb.get_display(0, 3, 6), "1234.56");
+        assert_eq!(wb.get_display(0, 3, 7), "$1,234.57");
+        assert_eq!(wb.get_display(0, 4, 0), "1,234.6");
+        assert_eq!(wb.get_display(0, 4, 1), "a-b-c");
+        assert_eq!(wb.get_display(0, 4, 2), "25.6%");
+
+        // Date & Time
+        wb.set_cell(0, 5, 0, "=TIME(12,0,0)");
+        wb.set_cell(0, 5, 1, "=HOUR(\"14:30:45\")");
+        wb.set_cell(0, 5, 2, "=WEEKDAY(\"2024-01-01\",2)");
+        wb.set_cell(0, 5, 3, "=ISOWEEKNUM(\"2024-01-01\")");
+        wb.set_cell(0, 5, 4, "=EDATE(\"2024-01-31\",1)");
+        wb.set_cell(0, 5, 5, "=EOMONTH(\"2024-01-15\",1)");
+        wb.set_cell(0, 5, 6, "=DATEDIF(\"2020-01-01\",\"2024-03-15\",\"Y\")");
+        wb.set_cell(0, 5, 7, "=DAYS(\"2024-01-10\",\"2024-01-01\")");
+        wb.set_cell(0, 6, 0, "=NETWORKDAYS(\"2024-01-01\",\"2024-01-07\")");
+        wb.set_cell(0, 6, 1, "=WORKDAY(\"2024-01-05\",1)");
+        wb.set_cell(0, 6, 2, "=DATEVALUE(\"2024-01-01\")");
+        wb.set_cell(0, 6, 3, "=TIMEVALUE(\"06:00:00\")");
+        assert_eq!(wb.get_display(0, 5, 0), "0.5");
+        assert_eq!(wb.get_display(0, 5, 1), "14");
+        assert_eq!(wb.get_display(0, 5, 2), "1");
+        assert_eq!(wb.get_display(0, 5, 3), "1");
+        assert_eq!(wb.get_display(0, 5, 4), "2024-02-29");
+        assert_eq!(wb.get_display(0, 5, 5), "2024-02-29");
+        assert_eq!(wb.get_display(0, 5, 6), "4");
+        assert_eq!(wb.get_display(0, 5, 7), "9");
+        assert_eq!(wb.get_display(0, 6, 0), "5");
+        assert_eq!(wb.get_display(0, 6, 1), "2024-01-08");
+        assert_eq!(wb.get_display(0, 6, 2), "45292");
+        assert_eq!(wb.get_display(0, 6, 3), "0.25");
+
+        // Lookup & Dynamic Arrays
+        wb.set_cell(0, 7, 0, "Q1");
+        wb.set_cell(0, 7, 1, "Q2");
+        wb.set_cell(0, 7, 2, "Q3");
+        wb.set_cell(0, 8, 0, "100");
+        wb.set_cell(0, 8, 1, "200");
+        wb.set_cell(0, 8, 2, "100");
+        wb.set_cell(0, 9, 0, "=CHOOSE(2,\"a\",\"b\",\"c\")");
+        wb.set_cell(0, 9, 1, "=HLOOKUP(\"Q2\",A8:C9,2,FALSE)");
+        wb.set_cell(0, 9, 2, "=ROWS(A8:C9)");
+        wb.set_cell(0, 9, 3, "=COLUMNS(A8:C9)");
+        wb.set_cell(0, 9, 4, "=ROW()");
+        wb.set_cell(0, 9, 5, "=COLUMN()");
+        assert_eq!(wb.get_display(0, 9, 0), "b");
+        assert_eq!(wb.get_display(0, 9, 1), "200");
+        assert_eq!(wb.get_display(0, 9, 2), "2");
+        assert_eq!(wb.get_display(0, 9, 3), "3");
+        assert_eq!(wb.get_display(0, 9, 4), "10");
+        assert_eq!(wb.get_display(0, 9, 5), "6");
+
+        let uniq = wb.eval_formula_array(0, "=UNIQUE(I9:I9)").unwrap();
+        assert_eq!(uniq.len(), 1);
+        wb.set_cell(0, 10, 0, "30");
+        wb.set_cell(0, 11, 0, "10");
+        wb.set_cell(0, 12, 0, "20");
+        wb.set_cell(0, 13, 0, "10");
+        let u = wb.eval_formula_array(0, "=UNIQUE(A11:A14)").unwrap();
+        assert_eq!(u.len(), 3);
+        let sorted = wb.eval_formula_array(0, "=SORT(A11:A13,1,1)").unwrap();
+        assert_eq!(sorted[0][0].display(), "10");
+        assert_eq!(sorted[2][0].display(), "30");
+        let filt = wb
+            .eval_formula_array(0, "=FILTER(A11:A14,A11:A14>=20)")
+            .unwrap();
+        assert_eq!(filt.len(), 2);
+        assert_eq!(filt[0][0].display(), "30");
+        assert_eq!(filt[1][0].display(), "20");
+    }
+
+    #[test]
+    fn row_col_insert_delete_shifts_formulas_and_respects_anchors() {
+        let mut wb = Workbook::new("Shift");
+        wb.set_cell(0, 0, 0, "10"); // A1
+        wb.set_cell(0, 1, 0, "20"); // A2
+        wb.set_cell(0, 2, 0, "30"); // A3
+        wb.set_cell(0, 3, 0, "=A1+A2+A3+$A$1"); // A4 -> 10+20+30+10 = 70
+        let s2 = wb.add_sheet("Other");
+        wb.set_cell(s2, 0, 0, "=Sheet1!A3*2"); // 60
+
+        // Insert row at index 1 (before row 2 / A2)
+        wb.insert_row(0, 1);
+        assert_eq!(wb.sheets[0].cells[&(4, 0)].raw, "=A1+A3+A4+$A$1");
+        assert_eq!(wb.get_display(0, 4, 0), "70");
+        assert_eq!(wb.sheets[s2].cells[&(0, 0)].raw, "=Sheet1!A4*2");
+        assert_eq!(wb.get_display(s2, 0, 0), "60");
+
+        // Delete row at index 2 (row 3 / value 20) -> A3 becomes #REF!
+        wb.delete_row(0, 2);
+        assert_eq!(wb.sheets[0].cells[&(3, 0)].raw, "=A1+#REF!+A3+$A$1");
+        assert_eq!(wb.get_display(0, 3, 0), "#REF!");
+        assert_eq!(wb.sheets[s2].cells[&(0, 0)].raw, "=Sheet1!A3*2");
+        assert_eq!(wb.get_display(s2, 0, 0), "60");
+
+        // Column insert / delete with mixed anchors ($A2)
+        wb.set_cell(0, 0, 1, "5"); // B1
+        wb.set_cell(0, 0, 2, "=B1+$A1"); // C1
+        wb.insert_col(0, 1); // insert before col B
+        assert_eq!(wb.sheets[0].cells[&(0, 3)].raw, "=C1+$A1");
+        wb.delete_col(0, 2); // delete col C (value 5)
+        assert_eq!(wb.sheets[0].cells[&(0, 2)].raw, "=#REF!+$A1");
+        assert_eq!(wb.get_display(0, 0, 2), "#REF!");
+    }
+
+    #[test]
+    fn large_workbook_5000_formulas_incremental_recalc() {
+        let mut wb = Workbook::new("Stress5K");
+        for r in 0..5_200 {
+            wb.set_cell(0, r, 0, (r as f64).to_string());
+            wb.set_cell(0, r, 1, format!("=A{}*3+1", r + 1));
+        }
+        // Editing a single input cell must only recalculate its single dependent formula.
+        wb.set_cell(0, 2_500, 0, "100");
+        assert_eq!(wb.get_display(0, 2_500, 1), "301");
+        assert_eq!(wb.last_recalc_count, 1);
     }
 }

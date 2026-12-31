@@ -1639,7 +1639,7 @@ impl eframe::App for WriteApp {
                                                 egui::TextEdit::multiline(&mut p.text)
                                                     .desired_width(f32::INFINITY)
                                                     .desired_rows(1)
-                                                    .align(halign)
+                                                    .align(egui::Align2([halign, egui::Align::TOP]))
                                                     .layouter(&mut layouter),
                                             )
                                         });
