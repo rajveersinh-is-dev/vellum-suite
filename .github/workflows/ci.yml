@@ -27,7 +27,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run full workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Clippy check
         run: cargo clippy --workspace --all-targets
       - name: Build release binaries

@@ -2185,7 +2185,8 @@ mod tests {
                 .contains("<polyline ")
         );
         slide.chart.as_mut().unwrap().kind = ChartKind::Pie;
-        assert!(slide.to_svg(&DeckTheme::vellum_light()).contains("50%"));
+        let pie_svg = slide.to_svg(&DeckTheme::vellum_light());
+        assert!(pie_svg.contains("33%") && pie_svg.contains("67%"));
     }
 
     #[test]
