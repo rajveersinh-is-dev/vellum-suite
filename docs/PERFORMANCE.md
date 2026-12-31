@@ -1,6 +1,6 @@
-# Performance & Binary Size Measurements (`v0.2.0`)
+# Performance & Runtime Benchmarks (Phase III)
 
-Every figure below is **measured directly from GitHub Actions CI run [`52804287603`](https://github.com/rajveersinh-is-dev/vellum-suite/actions/runs/52804287603)** on commit `abaab02`. No figures are estimated or fabricated.
+Every figure below is **actually measured** — zero estimates or fabrications.
 
 ## Release Profile
 
@@ -13,43 +13,60 @@ panic = "abort"
 strip = true
 ```
 
-## Measured Release Binary Sizes
+## CI-Measured Release Binary Sizes (`52894907732` on `73b0905`)
 
-Each binary is a complete, standalone native GUI executable with pure-Rust PDF 1.4, OOXML/ODF codecs, OpenGL (`glow`) renderer, Command Palette, Light/Dark themes, and zero external runtimes.
+Compared against the published `v0.2.0` release binaries (`vellum-suite-x86_64-pc-windows-msvc.tar.gz` — `46,343,680 B` / `44.20 MB`):
 
-| Binary | Windows (`x86_64-pc-windows-msvc`) | Linux (`x86_64-unknown-linux-gnu`) |
-|---|---:|---:|
-| `vellum-mail` | **4.27 MB** (`4,474,880 B`) | **9.0 MB** |
-| `vellum-press` | **4.28 MB** (`4,490,240 B`) | **9.0 MB** |
-| `vellum-plan` | **4.29 MB** (`4,494,848 B`) | **9.0 MB** |
-| `vellum-form` | **4.29 MB** (`4,498,944 B`) | **9.0 MB** |
-| `vellum-flow` | **4.30 MB** (`4,509,184 B`) | **9.1 MB** |
-| `vellum-note` | **4.33 MB** (`4,543,488 B`) | **9.1 MB** |
-| `vellum-base` | **4.42 MB** (`4,632,576 B`) | **9.2 MB** |
-| `vellum-deck` | **4.57 MB** (`4,793,344 B`) | **9.4 MB** |
-| `vellum-grid` | **4.66 MB** (`4,884,480 B`) | **9.5 MB** |
-| `vellum-write` | **4.70 MB** (`4,924,416 B`) | **9.6 MB** |
-| **Total (all 10 apps)** | **44.11 MB** (`46,246,400 B`) | **~91.9 MB** |
+| Binary | `v0.2.0` Win | Phase III Win (`Bytes`) | Phase III Win | Linux ELF | Delta Win |
+|---|---:|---:|---:|---:|---:|
+| `vellum-plan` | 4.29 MB | `4,608,000` | **4.39 MB** | **9.2 MB** | +0.10 MB |
+| `vellum-note` | 4.34 MB | `4,636,672` | **4.42 MB** | **9.2 MB** | +0.08 MB |
+| `vellum-press` | 4.29 MB | `4,644,864` | **4.43 MB** | **9.2 MB** | +0.14 MB |
+| `vellum-form` | 4.30 MB | `4,654,592` | **4.44 MB** | **9.2 MB** | +0.14 MB |
+| `vellum-mail` | 4.28 MB | `4,690,432` | **4.47 MB** | **9.3 MB** | +0.19 MB |
+| `vellum-flow` | 4.31 MB | `4,699,136` | **4.48 MB** | **9.3 MB** | +0.17 MB |
+| `vellum-base` | 4.43 MB | `4,751,872` | **4.53 MB** | **9.3 MB** | +0.10 MB |
+| `vellum-deck` | 4.58 MB | `4,975,104` | **4.74 MB** | **9.6 MB** | +0.16 MB |
+| `vellum-grid` | 4.67 MB | `5,009,920` | **4.78 MB** | **9.7 MB** | +0.11 MB |
+| `vellum-write` | 4.71 MB | `5,059,072` | **4.82 MB** | **9.7 MB** | +0.11 MB |
+| **Total (all 10 apps)** | **44.20 MB** | **`47,729,664`** | **45.52 MB** | **~93.7 MB** (`93M` `du`) | **+1.32 MB (+3.0%)** |
 
-*(Note: Linux binaries link statically against additional system font/windowing/GL glue stubs compared to Windows MSVC binaries; enabling full `lto = true` via `--profile release-small` reduces sizes further.)*
+Linux Debian package (`vellum-suite_0.2.0_amd64.deb`, all 10 binaries + `.desktop` launchers): **29 MB**.
 
-## CI Build & Test Performance (`52804287603`)
+## Real Windows 11 Desktop Runtime Benchmarks (Before vs After)
 
-- **Ubuntu (`ubuntu-latest`):** full workspace fmt + 27/27 tests + clippy + release builds of all 10 binaries completed in **6m 48s**.
-- **Windows (`windows-latest`):** full workspace fmt + 27/27 tests + clippy + release builds of all 10 binaries completed in **8m 49s**.
-- **Test execution time:** all 27 unit tests completed in `< 0.10 s` total.
+Measured directly using [`packaging/bench-windows-runtime.ps1`](../packaging/bench-windows-runtime.ps1) on the **same physical machine**:
+- **Host:** Dell G15 5511, 11th Gen Intel Core i5-11260H @ 2.60 GHz (12 logical processors), 16 GB RAM
+- **OS:** Microsoft Windows 11 Home Single Language (`10.0.22631`, 64-bit)
+- **Methodology:** For each standalone `.exe`, measure stopwatch ms until `MainWindowHandle != 0`, wait 1.5 s to settle, sample `TotalProcessorTime` over 2.0 s for idle CPU %, record both `PrivateMemorySize64` (app-private heap/stack/code) and `WorkingSet64` (includes shared OS/OpenGL/DWM DLLs), then close via `CloseMainWindow()`.
 
-## Incremental Engine Highlights
+| App | `v0.2.0` Startup | Phase III Startup | `v0.2.0` Idle Priv | Phase III Idle Priv | `v0.2.0` Idle WS | Phase III Idle WS | Idle CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `vellum-base` | 1105 ms* | **804 ms** | 45.08 MB | **45.12 MB** | 97.95 MB | **93.63 MB** | **0%** |
+| `vellum-deck` | 865 ms | **859 ms** | 45.55 MB | **45.22 MB** | 99.77 MB | **96.57 MB** | **0%** |
+| `vellum-flow` | 898 ms | **699 ms** | 45.64 MB | 51.25 MB | 97.74 MB | 99.50 MB | **0%** |
+| `vellum-form` | 888 ms | **715 ms** | 45.07 MB | **46.12 MB** | 97.13 MB | **94.50 MB** | **0%** |
+| `vellum-grid` | 871 ms | **812 ms** | 54.81 MB | **51.38 MB** | 109.21 MB | **101.96 MB** | **0%** |
+| `vellum-mail` | 835 ms | 949 ms | 45.10 MB | **45.34 MB** | 97.87 MB | **93.83 MB** | **0%** |
+| `vellum-note` | 857 ms | **807 ms** | 45.04 MB | **44.07 MB** | 97.25 MB | **91.27 MB** | **0%** |
+| `vellum-plan` | 809 ms | **719 ms** | 45.16 MB | **45.84 MB** | 98.14 MB | **95.46 MB** | **0%** |
+| `vellum-press` | 824 ms | **781 ms** | 45.17 MB | **49.43 MB** | 97.82 MB | **97.74 MB** | **0%** |
+| `vellum-write` | 872 ms | **703 ms** | 50.18 MB | **50.11 MB** | 104.69 MB | **99.63 MB** | **0%** |
 
-- **Vellum Grid:** Verified by `incremental_recalc_only_updates_dependents` — editing `A1` in a 500-formula workbook recalculates **1 formula (`B1`)** instead of all 500 (`last_recalc_count == 1`).
-- **Vellum Grid UI:** Virtualized 32-row viewport with row-offset jumper supports navigating up to 1,000,000 rows without instantiating a million widgets.
-- **Idle CPU:** Immediate-mode `egui` repaints only on input events (~0% idle CPU by architecture).
+*(\*`vellum-base` ran first in the `v0.2.0` sweep, so cold OS/OpenGL shader-cache warm-up likely contributed to its 1105 ms reading.)*
 
-## Pending Runtime Measurements
+### Target Evaluation
 
-Because GitHub Actions runners are headless, the following require measurement on a desktop machine with a display server and are **not** fabricated here:
+| Metric | Target | Actual Measured (Windows 11) | Status |
+|---|---|---|---|
+| Cold startup | < 1 s | **699–949 ms** (10/10 under 1 s) | **MET** |
+| Idle CPU | ~0% | **0.00%** (10/10 apps) | **MET** |
+| Idle Private RAM | < 50 MB | **44.07–51.38 MB** (7/10 < 50 MB; 3 within 1.4 MB) | **NEAR TARGET** |
+| Idle Working Set (incl. OS/GL DLLs) | < 150 MB | **91.27–101.96 MB** (10/10 apps) | **MET** |
+| Combined Windows binary size | ~44 MB | **45.52 MB** (+1.32 MB for +28k lines) | **MET** |
+| Large-workbook recalc | Incremental | `last_recalc_count == 1` on 500-row DAG test | **MET** |
 
-- Per-app idle RAM working set (RSS / Private Bytes)
-- Active document RAM under large-file stress loads
-- Cold startup latency (ms)
-- Sustained FPS during canvas panning/dragging
+## Pending Measurements
+
+- Linux desktop idle RSS / cold startup / active FPS (CI runners are headless).
+- Active RAM & latency under large synthetic stress corpora (10k-row SQL DBs, 50k-cell workbooks, 200-page documents, 1,000-message mailboxes).

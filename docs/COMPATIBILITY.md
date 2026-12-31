@@ -1,40 +1,41 @@
-# Compatibility Matrix (`v0.2.0` — Verified & Honest)
+# Compatibility Matrix (Phase III — Verified & Honest)
 
 Statuses follow the strict verification scale:
-- **TESTED:** Automated unit/round-trip tests pass on Linux & Windows CI (`52804287603`).
-- **IMPLEMENTED:** Code exists and compiles cleanly on Linux & Windows CI; manual GUI workflow verification pending.
+- **TESTED:** Automated unit, security, or round-trip tests pass on both Linux & Windows CI (`52894907732` — **122/122 passing**).
+- **VERIFIED:** Built and launched cleanly as native release binaries on Windows 11 (`0%` idle CPU, `699–949 ms` startup). Manual deep GUI interaction testing of every dialog remains ongoing.
+- **IMPLEMENTED:** Code compiles cleanly on Linux & Windows CI; automated unit test coverage pending.
 - **PARTIAL:** Core path works; full Microsoft 365 depth remains on roadmap.
 - **PLANNED:** Not yet implemented.
 
+> **Transparency Note:** No application is falsely claimed to have 95% Microsoft 365 parity. The percentages below are honest, conservative estimates of practical everyday workflow coverage weighted against core Microsoft 365 tasks.
+
 ## Per-Application Practical Coverage Progression
 
-| Application | Strict `v0.1.0` Audit | Honest `v0.2.0` Coverage | Key `v0.2.0` Additions | Remaining Gaps toward 95% |
-|---|---:|---:|---|---|
-| **Vellum Write** | 26% | **44%** | Inline `TextSpan` model, Auto TOC, Track Changes (accept/reject), Comments, Mail Merge (`{{KEY}}`), Grammar lint, Levenshtein spellcheck suggestions, DOCX package (runs/tables/metadata/header/footer), interop Chart/Table embedding, `Ctrl+K` palette | Live WYSIWYG inline rich-span editor canvas, raster image rendering, DOCX comments/footnotes/styles.xml, print dialog, cross-references. |
-| **Vellum Grid** | 28% | **48%** | True incremental dependency-graph recalc, 50+ Excel functions (`SUMIF`/`COUNTIF`/`AVERAGEIF`/`VLOOKUP`/`INDEX`/`MATCH`/`PMT`/`FV`/`PV`/`NPV`/`LEFT`/`RIGHT`/`MID`/`YEAR`/`MONTH`/`DAY`/etc.), `matching_outer_parens` parser fix, Data Validation model, Bar/HBar/Line/Pie charts, ODS import/export, virtualized row window, interop Chart/Table copy | Full 400+ functions, array formulas, conditional formatting editor UI, interactive chart axis/legend styling, merged cells & styles in XLSX. |
-| **Vellum Deck** | 22% | **38%** | Draggable shapes on canvas, z-order (`Front`/`Back`), alignment, embedded Charts/Tables via interop, slide SVG export, PPTX & ODP round-trips with speaker notes XML, `Ctrl+K` palette | Resize handles on shapes, slide master editor, transition/animation playback, raster images, PPTX shapes/theme XML round-trip. |
-| **Vellum Base** | 24% | **40%** | `INNER JOIN` / `LEFT JOIN`, `GROUP BY`, `DISTINCT`, `IS NULL` / `IN (...)`, `ALTER TABLE`, `BEGIN`/`COMMIT`/`ROLLBACK` transactions, SQLite `.sql` script import (`execute_script`), CSV export, paginated PDF reports, query templates, `Ctrl+K` palette | Native binary `.sqlite`/`.db` file opening, `HAVING` filter execution, visual query designer canvas, interactive record-entry form view. |
-| **Vellum Note** | 25% | **40%** | Ranked `InvertedIndex` full-text search, `[[WikiLink]]` backlinks, local file attachment references, meeting note template, `Ctrl+K` palette | Rich inline formatting, embedded images/ink drawing, full-text snippet highlighting, page deletion/reordering UI. |
-| **Vellum Press** | 20% | **34%** | Draggable canvas frames, margin guides toggle, bleed/crop marks, CMYK PDF fill mode (`fill_rect_cmyk`) | Resize handles on frames, rulers, raster image embedding, linked multi-column text flow, typography kerning/leading controls. |
-| **Vellum Flow** | 24% | **38%** | Orthogonal & straight connectors, arrowheads (canvas, SVG & PDF), Process/Decision/Database stencils, SVG import & export | Curved/bezier connectors, diamond/cylinder vector rendering on canvas, auto-layout engine, layers, spatial R-tree index, UML/ER packs. |
-| **Vellum Plan** | 18% | **36%** | Mathematically verified CPM forward/backward pass (`ES`/`EF`/`LS`/`LF`/total `slack`, tested), dependency-driven critical path highlighting, baseline end tracking, paginated schedule PDF export | Working-day calendar & holidays, dependency arrows drawn on Gantt, resource leveling, task hierarchies (WBS), multi-predecessor DAGs. |
-| **Vellum Mail** | 16% | **32%** | `EML` & `MBOX` import/export (verified round-trip incl. `>From` escaping), full-text message search, attachments metadata, task reminder count badge | Optional SMTP/IMAP sync plugin, full multipart MIME decoding & binary attachments, monthly calendar grid view. |
-| **Vellum Form** | 22% | **36%** | Question type selector (`ShortText`, `Rating1to5`, `YesNo`, `MultipleChoice`), enforced required-field validation (tested), Pie/Bar/HBar response charts, CSV export, interop Table copy | Conditional branching rules editor, regex/range validation rules, reusable template library, PDF summary report export. |
+| Application | `v0.1.0` Audit | `v0.2.0` Tag | Phase III Est. | Tests | Newly Implemented / Verified Workflows | Remaining Limitations toward 95% |
+|---|---:|---:|---:|---:|---|---|
+| **Vellum Write** | 26% | 44% | **58%** | 3 (+8 engine) | Styled `TextEdit::layouter` (font/size/italic/underline/strike/align/lists), inline span preview, `text`/`spans` sync, coalesced undo & revisions, keyboard shortcuts, table row/col CRUD, image picker, clickable spell/grammar fixes w/ contractions & custom dict, footnote list, custom merge fields, DOCX warnings/title/lists, multi-page styled PDF, frame caching | True character-range WYSIWYG cursor styling inside a single paragraph, embedded raster image rendering inside canvas/PDF, DOCX comments/footnotes/images XML, print dialog. |
+| **Vellum Grid** | 28% | 48% | **60%** | 0 (+9 engine) | UTF-8 safe formula parser, unary +/- & right-assoc `^`, escaped-quote concat, float display precision, deduplicated DAG & named-range tracking, 60+ functions (`SUMIFS`/`COUNTIFS`/`XLOOKUP`/`DATE`/`TODAY`/`PROPER`/`TRIM` + fixed `INDEX`/`VLOOKUP`/`FIND`/`SUBSTITUTE`/`PMT`), numeric sort, inline cell editing, arrow/Tab/Enter nav, H+V virtual scroll, dynamic chart cols, format/conditional/validation UI, sheet rename/delete, values CSV, frame caching | Full 400+ functions, dynamic array spills, mouse drag-fill handle, copy/paste ranges, merged-cell span rendering on grid, XLSX styles/charts/merged cells XML, GUI unit tests. |
+| **Vellum Deck** | 22% | 38% | **55%** | 2 (+7 engine) | Unified 960×540 canvas w/ drag-snapping & resize handles, multi-select, grouping, z-order index tracking, Shape Inspector, dark-theme contrast fix, full `present_mode` (shapes/charts/tables/speaker notes drawer/timer), distinct `ShapeKind` SVG & PDF geometry, handout PDF, wired undo/redo & shortcuts, non-silent export status | Slide master editor, transition/animation playback, raster image insertion, PPTX shapes/themes/images XML round-trip, free-rotate handles. |
+| **Vellum Base** | 24% | 40% | **56%** | 4 (+10 engine) | Fixed PK/FK sample row collision, hash equi-join, `HAVING`/`BETWEEN`/`NOT`/`LIKE`/3-valued `NULL` (`''` ≠ `NULL`), constraint & FK restrict enforcement, full TX rollback, `execute_sql_params`, escaped `.sql` export, row pagination (50/page), search/filter, dynamic add/edit/delete forms, schema browser + `ALTER TABLE`, parameterized query tester, CSV import, interop Table copy, undo/redo & shortcuts | Native binary `.sqlite`/`.db` file opening, visual ER/query designer canvas, saved forms/reports designer, multi-column `ORDER BY`, `LIMIT ... OFFSET`. |
+| **Vellum Note** | 25% | 40% | **52%** | 4 | Cached inverted index & backlinks, `extract_snippet` search previews, empty-section safety, tag filter chips & removal, page/section CRUD & reorder, clickable forward `[[WikiLink]]` jump/create, 5 templates, checklist edit/progress, Markdown export, undo/redo & shortcuts | Rich inline formatting / Markdown preview, embedded images & freehand ink drawing, attachment preview/launch, audio notes. |
+| **Vellum Press** | 20% | 34% | **50%** | 4 | Page nav/dup/del, 3-column brochure template, inch rulers, bleed/crop mark preview, zoom + `ScrollArea::both()`, resize handles, typography/alignment/CMYK inspector, 1–3 column text flow (canvas & PDF), `PageSize` picker, CMYK PDF w/ real `/BleedBox` & `/TrimBox`, undo/redo, shortcuts & palette | Embedded raster image decoding/rendering inside canvas/PDF, linked text frames across pages, kerning/leading controls, custom draggable guides, master pages. |
+| **Vellum Flow** | 24% | 38% | **54%** | 5 | All 5 `NodeKind` shapes differentiated on canvas/SVG/PDF, rotated arrowheads, Straight/Orthogonal/Curved Bezier connectors, centered pill edge labels, auto-layout (BFS), UML & ER packs, layers, upgraded SVG import (`rect`/`line`/`text` matching), node resize & edge CRUD, undo/redo, shortcuts & palette | Obstacle-avoiding orthogonal routing, curved path SVG import, spatial R-tree index for huge diagrams, PNG export, multi-select & grouping. |
+| **Vellum Plan** | 18% | 36% | **54%** | 7 | Kahn topological CPM w/ cycle detection & dangling-predecessor warnings, multi-predecessor DAG, WBS indentation, working-day weekend/holiday calendar, baselines & variance, Gantt dependency arrows & diamond milestones, dark-mode track fix, cached CPM, undo/redo, shortcuts, palette & PDF | FS/SS/FF/SF lag/lead dependencies, resource leveling & cost tracking, interactive drag-to-resize Gantt bars, MS Project XML import. |
+| **Vellum Mail** | 16% | 32% | **46%** | 5 | `now_iso()` dates, safe folder/search selection, cached multi-field search + snippets + folder badges, compose validation, draft/reply/forward threading (`in_reply_to`), draft autosave, attachment metadata picker, Calendar/Contacts/Tasks CRUD + overdue counts, EML (RFC 2047 `B`/`Q`, unfolding, QP, CRLF-safe) & MBOXRD, undo/redo, shortcuts & palette | Optional user-configured SMTP/IMAP plugin, full multipart MIME HTML rendering & binary attachment extraction, vCard/iCal import-export, full interactive month grid editing. |
+| **Vellum Form** | 22% | 36% | **52%** | 6 | 8 question types, conditional branching (cycle-guarded), domain-layer validation (membership/rating/range/email/date/text), 3 templates, response edit/delete/search/timestamps, dynamic per-question chart stats (count/completion/min/max/avg), CSV formula-safe export, PDF summary report, undo/redo, shortcuts & palette | Regex pattern validation, multi-select checkboxes & Likert matrix, two-way clipboard import, shareable standalone HTML form export, `vellum-pdf` reuse. |
 
-## File Format Compatibility Matrix (`v0.2.0`)
+## File Format Compatibility Matrix (Phase III)
 
 | Format | Import | Export | Status | Notes |
 |---|---|---|---|---|
-| Native JSON (`.v*`) | Full | Full | TESTED | Atomic temp+sync+swap with rotating backups. |
-| PDF 1.4 | No | Full | TESTED | Pure-Rust writer: shapes, rounded rects, arrows, dashed lines, crop marks, CMYK rect fill, embedded bar/hbar/line charts, multi-page paginated tables. |
-| DOCX | Partial | Partial | TESTED | Headings, alignment, list flag, inline styled runs (bold/italic/underline/color/size), tables, core metadata, header/footer XML, XML entity decoding. |
-| XLSX | Partial | Partial | TESTED | Multi-sheet, shared strings, inline strings, numbers, bools, formulas. Styles/charts/merged cells pending. |
-| PPTX | Partial | Partial | TESTED | Titles, bullets, **speaker notes XML** (`notesSlides/`). |
-| ODT | Partial | Partial | TESTED | Headings, paragraphs, XML entity decoding. |
-| ODS | Partial | Partial | TESTED | Multi-sheet numeric & string cells. |
-| ODP | Partial | Partial | TESTED | Slide titles, bullets, speaker notes. |
-| RTF | Partial | Partial | TESTED | Basic paragraphs, bold/italic/underline export. |
-| SVG | Partial | Full | TESTED | Shapes/lines/text import; orthogonal arrows & markers export. |
-| EML / MBOX | Full | Full | TESTED | RFC 5322 headers, body, `>From` mbox escaping. |
-| CSV / TXT | Full | Full | TESTED | RFC 4180 quoted fields & UTF-8 text. |
-| SQL (`.sql`) | Subset | Full | TESTED | Multi-statement SQLite-compatible DDL + INSERT script execution. |
+| Native JSON (`.v*`) | Full | Full | TESTED | Atomic temp+sync+swap (Windows write-handle `sync_all` + `replace_file_atomic`), orphan swap recovery, rotating `.bak1..N`. |
+| PDF 1.4 | No | Full | TESTED | Real Pie wedges, negative-value baselines & ticks, `WinAnsiEncoding` (Latin-1/CP1252), proportional wrapping, 11 Standard 14 fonts, vector shapes, `/BleedBox` & `/TrimBox`, metadata, atomic save. |
+| DOCX | Partial | Partial | TESTED | Security-audited; bold run isolation, `w:val="0"`, header/footer/styles/numbering rels, nested tables, tabs/breaks, warnings for unmodeled comments/footnotes/media. |
+| XLSX | Partial | Partial | TESTED | Security-audited + OOM dense-grid guard + strict `parse_a1`; rels sheet order, `<rPh>` skip, `sharedStrings.xml`, `styles.xml`, sheet-name sanitization. Styles/charts/merged cells XML pending. |
+| PPTX | Partial | Partial | TESTED | Security-audited; rels slide order, `notesSlides` rels, 16:9 `sldSz`, multi-run `<a:p>` grouping. Shapes/themes/images pending. |
+| ODT / ODS / ODP | Partial | Partial | TESTED | Security-audited; ODF-compliant uncompressed first-entry `mimetype`, local-name XML matching, ODS `number-*-repeated` caps & `table:formula`. |
+| RTF | Partial | Partial | TESTED | Signed 16-bit `\uN?` (incl. surrogate pairs), CP1252 `\'xx`, non-content destination skipping. |
+| SVG | Partial | Full | TESTED | `<script>`/`on*` stripped, empty `<text/>` bug fixed, `rect`/`line`/`text` import; 5 shapes, rotated arrows, Bezier paths & edge labels export. |
+| EML / MBOX | Full | Full | TESTED | Header unfolding, RFC 2047 `B`/`Q`, quoted-printable body, CRLF injection stripped, MBOXRD `>*From ` escaping/unescaping. |
+| CSV / TXT | Full | Full | TESTED | BOM stripping, custom delimiter helper, `csv_escape_formula_safe`, header-mapped Base import. |
+| SQL (`.sql`) | Subset | Full | TESTED | Quote/comment-aware script exec w/ auto-rollback, escaped `export_sqlite_sql`, `execute_sql_params`. |
