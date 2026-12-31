@@ -2,6 +2,7 @@
 //! embedded tables & charts, alignment, distribution, z-order layers, grouping,
 //! transitions, speaker notes, SVG export, handout PDF, and PPTX/ODP/PDF conversion.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use vellum_core::{ChartKind, ChartSpec, ColorRgba, Result};
@@ -872,7 +873,7 @@ impl Slide {
                 && zones.chart_rect.is_none()
             {
                 let mid = self.bullets.len().div_ceil(2);
-                let col_w = 396.0;
+                let col_w: f32 = 396.0;
                 let _ = writeln!(
                     body,
                     "<line x1=\"480\" y1=\"{}\" x2=\"480\" y2=\"{}\" stroke=\"{accent_hex}\" stroke-opacity=\"0.35\" stroke-width=\"1\"/>",
