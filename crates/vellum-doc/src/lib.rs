@@ -16,6 +16,14 @@ use vellum_formats::{
 };
 use vellum_pdf::{PdfDocument, PdfFont, PdfPage};
 
+pub mod export;
+pub mod review;
+
+pub use export::import_html_basic;
+pub use review::{
+    CommentReply, CrossRef, DiffSegment, SearchMatch, SearchOptions, diff_blocks_lcs,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
     Left,
@@ -237,6 +245,10 @@ pub struct Comment {
     pub author: String,
     pub text: String,
     pub resolved: bool,
+    #[serde(default)]
+    pub range: Option<(usize, usize)>,
+    #[serde(default)]
+    pub replies: Vec<CommentReply>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,13 +500,7 @@ impl Document {
     }
 
     pub fn add_comment(&mut self, block_index: usize, text: impl Into<String>) {
-        self.comments.push(Comment {
-            id: vellum_core::next_id(),
-            block_index,
-            author: self.author.clone(),
-            text: text.into(),
-            resolved: false,
-        });
+        let _ = self.add_comment_with_range(block_index, None, text);
     }
 
     pub fn record_revision(&mut self, block_index: usize, old_text: String, new_text: String) {
@@ -1061,6 +1067,8 @@ impl Document {
         let mut page = PdfPage::new(w, h);
         let mut y = top_y;
         let mut num_idx = 0usize;
+        let mut heading_bookmarks: Vec<(String, usize, f32)> = Vec::new();
+        let mut pdf_links: Vec<(usize, f32, f32, f32, f32, String)> = Vec::new();
 
         for block in &self.blocks {
             match block {
@@ -1112,6 +1120,7 @@ impl Document {
                             color: p.color,
                             underline: p.underline,
                             strikethrough: p.strikethrough,
+                            hyperlink: None,
                         });
                     }
                     if !p.spans.is_empty() {
@@ -1132,6 +1141,7 @@ impl Document {
                                 color: sp.color.unwrap_or(p.color),
                                 underline: sp.underline || p.underline,
                                 strikethrough: p.strikethrough,
+                                hyperlink: sp.hyperlink.clone().or_else(|| p.hyperlink.clone()),
                             });
                         }
                     } else {
@@ -1142,6 +1152,7 @@ impl Document {
                             color: p.color,
                             underline: p.underline,
                             strikethrough: p.strikethrough,
+                            hyperlink: p.hyperlink.clone(),
                         });
                     }
 
@@ -1156,6 +1167,12 @@ impl Document {
                         page = PdfPage::new(w, h);
                         y = top_y;
                     }
+                    if is_heading {
+                        let heading_title = p.effective_text();
+                        if !heading_title.trim().is_empty() {
+                            heading_bookmarks.push((heading_title, pages.len(), y));
+                        }
+                    }
 
                     for laid in lines {
                         let line_step = laid.max_size_pt * line_spacing;
@@ -1164,7 +1181,17 @@ impl Document {
                             page = PdfPage::new(w, h);
                             y = top_y;
                         }
-                        draw_styled_line(&mut page, &laid, left_x, y, content_w, p.align);
+                        let page_idx = pages.len();
+                        draw_styled_line(
+                            &mut page,
+                            &laid,
+                            left_x,
+                            y,
+                            content_w,
+                            p.align,
+                            page_idx,
+                            &mut pdf_links,
+                        );
                         y += line_step;
                     }
                     y += p.space_after_pt.max(0.0);
@@ -1294,6 +1321,7 @@ impl Document {
                     color: ColorRgba::rgb(71, 85, 105),
                     underline: false,
                     strikethrough: false,
+                    hyperlink: None,
                 }];
                 for laid in wrap_styled_fragments(&frags, content_w, 8.5) {
                     let step = laid.max_size_pt * 1.25;
@@ -1302,7 +1330,17 @@ impl Document {
                         page = PdfPage::new(w, h);
                         y = top_y;
                     }
-                    draw_styled_line(&mut page, &laid, left_x, y, content_w, TextAlign::Left);
+                    let page_idx = pages.len();
+                    draw_styled_line(
+                        &mut page,
+                        &laid,
+                        left_x,
+                        y,
+                        content_w,
+                        TextAlign::Left,
+                        page_idx,
+                        &mut pdf_links,
+                    );
                     y += step;
                 }
             }
@@ -1325,6 +1363,20 @@ impl Document {
             }
             pdf.add_page(p);
         }
+        for (title, page_idx, y_top) in heading_bookmarks {
+            pdf.add_bookmark(&title, page_idx, y_top);
+        }
+        for (page_idx, lx, ly, lw, lh, uri) in pdf_links {
+            let _ = pdf.add_link(page_idx, lx, ly, lw, lh, &uri);
+        }
+        pdf
+    }
+
+    /// Exports the document to PDF with `FlateDecode` stream compression enabled
+    /// and `/Outlines` bookmarks emitted for every heading.
+    pub fn to_pdf_compressed(&self) -> PdfDocument {
+        let mut pdf = self.to_pdf();
+        pdf.set_compress_streams(true);
         pdf
     }
 }
@@ -1410,6 +1462,7 @@ struct StyledFragment {
     color: ColorRgba,
     underline: bool,
     strikethrough: bool,
+    hyperlink: Option<String>,
 }
 
 struct StyledLine {
@@ -1457,6 +1510,7 @@ fn merge_fragment(line: &mut Vec<StyledFragment>, frag: StyledFragment) {
         && last.color == frag.color
         && last.underline == frag.underline
         && last.strikethrough == frag.strikethrough
+        && last.hyperlink == frag.hyperlink
     {
         last.text.push_str(&frag.text);
         return;
@@ -1587,6 +1641,7 @@ fn wrap_styled_fragments(
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_styled_line(
     page: &mut PdfPage,
     line: &StyledLine,
@@ -1594,6 +1649,8 @@ fn draw_styled_line(
     y_top: f32,
     content_w: f32,
     align: TextAlign,
+    page_idx: usize,
+    pdf_links: &mut Vec<(usize, f32, f32, f32, f32, String)>,
 ) {
     if line.fragments.is_empty() {
         return;
@@ -1646,6 +1703,11 @@ fn draw_styled_line(
                     let sy = y_top + piece.size_pt * 0.58;
                     page.draw_line(cx, sy, cx + pw, sy, piece.color, deco_w);
                 }
+                if let Some(url) = &piece.hyperlink
+                    && pw > 0.0
+                {
+                    pdf_links.push((page_idx, cx, y_top, pw, piece.size_pt * 1.2, url.clone()));
+                }
                 cx += pw + gap;
             }
             return;
@@ -1668,6 +1730,11 @@ fn draw_styled_line(
         if frag.strikethrough {
             let sy = y_top + frag.size_pt * 0.58;
             page.draw_line(cx, sy, cx + fw, sy, frag.color, deco_w);
+        }
+        if let Some(url) = &frag.hyperlink
+            && fw > 0.0
+        {
+            pdf_links.push((page_idx, cx, y_top, fw, frag.size_pt * 1.2, url.clone()));
         }
         cx += fw;
     }
@@ -2718,5 +2785,372 @@ mod tests {
         let issues = doc.lint_grammar();
         assert!(issues.iter().any(|i| i.message.contains("'word'")));
         assert!(issues.iter().any(|i| i.message.contains("'test'")));
+    }
+
+    fn reconstruct_old(segs: &[DiffSegment]) -> String {
+        let mut s = String::new();
+        for seg in segs {
+            match seg {
+                DiffSegment::Equal(t) | DiffSegment::Delete(t) => s.push_str(t),
+                DiffSegment::Insert(_) => {}
+            }
+        }
+        s
+    }
+
+    fn reconstruct_new(segs: &[DiffSegment]) -> String {
+        let mut s = String::new();
+        for seg in segs {
+            match seg {
+                DiffSegment::Equal(t) | DiffSegment::Insert(t) => s.push_str(t),
+                DiffSegment::Delete(_) => {}
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn lcs_diff_engine_and_bulk_revisions() {
+        // Empty strings
+        assert!(diff_blocks_lcs("", "").is_empty());
+        assert_eq!(
+            diff_blocks_lcs("", "hello"),
+            vec![DiffSegment::Insert("hello".into())]
+        );
+        assert_eq!(
+            diff_blocks_lcs("hello", ""),
+            vec![DiffSegment::Delete("hello".into())]
+        );
+
+        // Identical
+        assert_eq!(
+            diff_blocks_lcs("same text", "same text"),
+            vec![DiffSegment::Equal("same text".into())]
+        );
+
+        // Insertion & deletion
+        let ins = diff_blocks_lcs("the brown fox", "the quick brown fox");
+        assert_eq!(reconstruct_old(&ins), "the brown fox");
+        assert_eq!(reconstruct_new(&ins), "the quick brown fox");
+        assert!(
+            ins.iter()
+                .any(|s| matches!(s, DiffSegment::Insert(t) if t.contains("quick")))
+        );
+
+        let del = diff_blocks_lcs("one two three four", "one four");
+        assert_eq!(reconstruct_old(&del), "one two three four");
+        assert_eq!(reconstruct_new(&del), "one four");
+        assert!(
+            del.iter()
+                .any(|s| matches!(s, DiffSegment::Delete(t) if t.contains("two")))
+        );
+
+        // Multi-word replacement
+        let rep = diff_blocks_lcs("fast native rust editor", "modern offline rust suite");
+        assert_eq!(reconstruct_old(&rep), "fast native rust editor");
+        assert_eq!(reconstruct_new(&rep), "modern offline rust suite");
+
+        // Unicode / emoji
+        let uni_old = "Caf\u{00e9} \u{1f680} launch day";
+        let uni_new = "Caf\u{00e9} \u{2728} launch night";
+        let uni = diff_blocks_lcs(uni_old, uni_new);
+        assert_eq!(reconstruct_old(&uni), uni_old);
+        assert_eq!(reconstruct_new(&uni), uni_new);
+
+        // apply_diff_revisions + accept_all_revisions + reject_all_revisions
+        let mut doc = Document::new("DiffRev");
+        doc.blocks = vec![DocBlock::Paragraph(Paragraph::new(
+            "new line",
+            ParagraphStyle::Normal,
+        ))];
+        let ids = doc.apply_diff_revisions(0, "old text", "old line");
+        assert!(!ids.is_empty());
+        assert_eq!(doc.revisions.len(), ids.len());
+        assert_eq!(doc.accept_all_revisions(), ids.len());
+        assert!(doc.revisions.iter().all(|r| r.accepted == Some(true)));
+        assert_eq!(doc.accept_all_revisions(), 0);
+
+        // Whole-block revision rejected via reject_all_revisions
+        doc.record_revision(0, "old line".into(), "new line".into());
+        assert_eq!(doc.reject_all_revisions(), 1);
+        if let DocBlock::Paragraph(p) = &doc.blocks[0] {
+            assert_eq!(p.effective_text(), "old line");
+        }
+    }
+
+    #[test]
+    fn comments_crud_replies_resolve_and_serde_compat() {
+        // Backwards compatibility: deserialize legacy Comment JSON lacking `range` and `replies`.
+        let legacy_json =
+            r#"{"id":1,"block_index":0,"author":"Alex","text":"Legacy note","resolved":false}"#;
+        let legacy: Comment = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.range, None);
+        assert!(legacy.replies.is_empty());
+
+        let mut doc = Document::new("Comments");
+        doc.author = "Asha".into();
+        doc.blocks = vec![
+            DocBlock::Paragraph(Paragraph::new("First paragraph", ParagraphStyle::Normal)),
+            DocBlock::Paragraph(Paragraph::new("Second paragraph", ParagraphStyle::Normal)),
+        ];
+
+        let c1 = doc.add_comment_with_range(0, Some((0, 5)), "Clarify term");
+        let c2 = doc.add_comment_with_range(1, None, "Add citation");
+        assert_eq!(doc.comments_for_block(0).len(), 1);
+        assert_eq!(doc.unresolved_comments().len(), 2);
+
+        let reply_id = doc.reply_to_comment(c1, "Bob", "Updated phrasing");
+        assert!(reply_id.is_some());
+        assert!(doc.reply_to_comment(999_999, "Bob", "Missing").is_none());
+        assert_eq!(doc.comments[0].replies.len(), 1);
+        assert_eq!(doc.comments[0].range, Some((0, 5)));
+
+        assert!(doc.resolve_comment(c1, true));
+        assert!(!doc.resolve_comment(999_999, true));
+        assert_eq!(doc.unresolved_comments().len(), 1);
+        assert_eq!(doc.unresolved_comments()[0].id, c2);
+
+        assert!(doc.delete_comment(c2));
+        assert!(!doc.delete_comment(c2));
+        assert_eq!(doc.comments.len(), 1);
+    }
+
+    #[test]
+    fn bookmarks_and_cross_references() {
+        let mut doc = Document::new("XRef");
+        doc.blocks = vec![
+            DocBlock::Paragraph(Paragraph::new("Intro", ParagraphStyle::Heading1)),
+            DocBlock::Paragraph(Paragraph::new("Body paragraph.", ParagraphStyle::Normal)),
+            DocBlock::PageBreak,
+            DocBlock::Paragraph(Paragraph::new("Appendix A", ParagraphStyle::Heading2)),
+        ];
+
+        assert!(!doc.add_bookmark("", 0));
+        assert!(!doc.add_bookmark("oob", 99));
+        assert!(doc.add_bookmark("sec_intro", 0));
+        assert!(doc.add_bookmark("body_note", 1));
+        assert!(doc.add_bookmark("sec_app", 3));
+
+        // Updating existing bookmark moves its anchor
+        assert!(doc.add_bookmark("body_note", 3));
+        assert_eq!(doc.get_bookmark("body_note").unwrap().block_index, 3);
+
+        let xr_intro = doc.resolve_cross_ref("sec_intro").unwrap();
+        assert_eq!(xr_intro.block_index, 0);
+        assert_eq!(xr_intro.heading_text.as_deref(), Some("Intro"));
+        assert_eq!(xr_intro.estimated_page, 1);
+
+        let xr_app = doc.resolve_cross_ref("sec_app").unwrap();
+        assert_eq!(xr_app.block_index, 3);
+        assert_eq!(xr_app.heading_text.as_deref(), Some("Appendix A"));
+        assert_eq!(xr_app.estimated_page, 2);
+
+        assert!(doc.remove_bookmark("body_note"));
+        assert!(!doc.remove_bookmark("body_note"));
+        assert!(doc.resolve_cross_ref("missing").is_none());
+    }
+
+    #[test]
+    fn search_options_case_whole_word_wildcard_and_replace_all() {
+        let mut doc = Document::new("Search");
+        doc.blocks = vec![
+            DocBlock::Paragraph(Paragraph::new(
+                "Cat catalog caterpillar CAT cat!",
+                ParagraphStyle::Normal,
+            )),
+            DocBlock::Paragraph(Paragraph::new("color colour colr", ParagraphStyle::Normal)),
+        ];
+
+        // Case-sensitive whole-word
+        let opts_cw = SearchOptions {
+            case_sensitive: true,
+            whole_word: true,
+            wildcard: false,
+        };
+        let hits = doc.find_with_options("cat", &opts_cw);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].block_index, 0);
+        assert_eq!(hits[0].matched_text, "cat");
+
+        // Case-insensitive whole-word
+        let opts_iw = SearchOptions {
+            case_sensitive: false,
+            whole_word: true,
+            wildcard: false,
+        };
+        assert_eq!(doc.find_with_options("cat", &opts_iw).len(), 3);
+
+        // Wildcard `?` and `*`
+        let opts_wc = SearchOptions {
+            case_sensitive: false,
+            whole_word: true,
+            wildcard: true,
+        };
+        let wc_hits = doc.find_with_options("col*r", &opts_wc);
+        assert_eq!(wc_hits.len(), 3);
+        let q_hits = doc.find_with_options("col?r", &opts_wc);
+        assert_eq!(q_hits.len(), 1);
+
+        // Replace all with whole-word
+        let replaced = doc.replace_all_with_options("cat", "dog", &opts_iw);
+        assert_eq!(replaced, 3);
+        if let DocBlock::Paragraph(p) = &doc.blocks[0] {
+            assert_eq!(p.effective_text(), "dog catalog caterpillar dog dog!");
+        }
+    }
+
+    #[test]
+    fn html_export_xss_escaping_and_basic_round_trip() {
+        let mut doc = Document::new("XSS <script>alert(1)</script>");
+        doc.author = "A&B \"Author\"".into();
+        let mut para = Paragraph::new("unused", ParagraphStyle::Normal);
+        para.spans = vec![
+            TextSpan {
+                text: "<script>alert('xss')</script>".into(),
+                bold: true,
+                italic: false,
+                underline: true,
+                color: Some(ColorRgba::ACCENT_BLUE),
+                font_size_pt: None,
+                hyperlink: Some("javascript:alert(1)".into()),
+            },
+            TextSpan {
+                text: " safe link".into(),
+                bold: false,
+                italic: true,
+                underline: false,
+                color: None,
+                font_size_pt: None,
+                hyperlink: Some("https://example.com/a?x=1&y=2".into()),
+            },
+        ];
+        doc.blocks = vec![
+            DocBlock::Paragraph(Paragraph::new("Main Title", ParagraphStyle::Title)),
+            DocBlock::Paragraph(Paragraph::new("Chapter 1", ParagraphStyle::Heading1)),
+            DocBlock::Paragraph(para),
+            DocBlock::Paragraph(Paragraph::new("Item A", ParagraphStyle::BulletItem)),
+            DocBlock::Paragraph(Paragraph::new("Item B", ParagraphStyle::BulletItem)),
+            DocBlock::Table(DocTable {
+                rows: vec![
+                    vec!["Key".into(), "Value".into()],
+                    vec!["<b>safe</b>".into(), "42".into()],
+                ],
+                header_row: true,
+            }),
+        ];
+        doc.footnotes.push(Footnote {
+            number: 1,
+            text: "Note <img src=x onerror=alert(1)>".into(),
+        });
+        doc.add_comment(1, "Comment <script>bad()</script>");
+
+        let html = doc.export_html();
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<img src=x"));
+        assert!(!html.contains("javascript:alert(1)"));
+        assert!(html.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;"));
+        assert!(html.contains("href=\"https://example.com/a?x=1&amp;y=2\""));
+        assert!(html.contains("<ul>"));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("Footnotes"));
+        assert!(html.contains("Comments"));
+
+        let imported = import_html_basic(&html);
+        assert!(imported.title.contains("XSS"));
+        assert!(!imported.export_html().contains("<script>"));
+        assert!(imported.export_html().contains("&lt;script&gt;"));
+        assert!(
+            imported
+                .blocks
+                .iter()
+                .any(|b| matches!(b, DocBlock::Paragraph(p) if p.style == ParagraphStyle::Heading1 && p.effective_text().contains("Chapter 1")))
+        );
+        assert!(
+            imported.blocks.iter().any(
+                |b| matches!(b, DocBlock::Paragraph(p) if p.style == ParagraphStyle::BulletItem)
+            )
+        );
+        assert!(
+            imported
+                .blocks
+                .iter()
+                .any(|b| matches!(b, DocBlock::Table(_)))
+        );
+
+        // Stripping <script> blocks on untrusted HTML import
+        let untrusted =
+            "<html><body><script>evil()</script><p>Hello <b>World</b></p></body></html>";
+        let clean = import_html_basic(untrusted);
+        assert!(!clean.export_txt_string().contains("evil"));
+        assert!(clean.export_txt_string().contains("Hello World"));
+    }
+
+    #[test]
+    fn pdf_emits_outlines_for_headings_and_compressed_export() {
+        let mut doc = Document::new("Bookmarked PDF");
+        doc.blocks = vec![
+            DocBlock::Paragraph(Paragraph::new("Introduction", ParagraphStyle::Heading1)),
+            DocBlock::Paragraph(Paragraph::new("Some body text.", ParagraphStyle::Normal)),
+            DocBlock::PageBreak,
+            DocBlock::Paragraph(Paragraph::new("Conclusion", ParagraphStyle::Heading2)),
+        ];
+
+        let pdf = doc.to_pdf();
+        let bytes = pdf.to_bytes().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/Outlines"));
+        assert!(text.contains("(Introduction)"));
+        assert!(text.contains("(Conclusion)"));
+
+        let compressed = doc.to_pdf_compressed();
+        let c_bytes = compressed.to_bytes().unwrap();
+        assert!(!c_bytes.is_empty());
+        let c_text = String::from_utf8_lossy(&c_bytes);
+        assert!(c_text.contains("/Outlines"));
+    }
+
+    #[test]
+    fn large_document_stress_search_outline_stats_html() {
+        let mut doc = Document::new("Large Doc");
+        doc.blocks.clear();
+        for i in 0..240usize {
+            if i % 20 == 0 {
+                doc.blocks.push(DocBlock::Paragraph(Paragraph::new(
+                    format!("Section {}", i / 20 + 1),
+                    ParagraphStyle::Heading1,
+                )));
+            } else {
+                doc.blocks.push(DocBlock::Paragraph(Paragraph::new(
+                    format!(
+                        "Paragraph {i} contains offline Rust engineering notes and marker_{}.",
+                        i % 10
+                    ),
+                    ParagraphStyle::Normal,
+                )));
+            }
+        }
+
+        let toc = doc.generate_toc();
+        assert_eq!(toc.len(), 12);
+
+        let stats = doc.stats();
+        assert_eq!(stats.paragraphs, 240);
+        assert!(stats.words > 1500);
+        assert!(stats.estimated_pages >= 4);
+
+        let hits = doc.find_with_options(
+            "marker_5",
+            &SearchOptions {
+                case_sensitive: true,
+                whole_word: true,
+                wildcard: false,
+            },
+        );
+        assert_eq!(hits.len(), 24);
+
+        let html = doc.export_html();
+        assert!(html.contains("Section 12"));
+        assert!(html.contains("Paragraph 239"));
+        assert!(!html.is_empty());
     }
 }

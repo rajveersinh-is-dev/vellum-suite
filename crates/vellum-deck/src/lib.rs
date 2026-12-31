@@ -11,17 +11,20 @@ use vellum_formats::{
 };
 use vellum_pdf::{PdfDocument, PdfFont, PdfPage, estimate_text_width};
 
+pub mod layout_anim;
+pub use layout_anim::*;
+
 /// Canonical slide canvas width in typographic points / SVG units (16:9).
 pub const SLIDE_WIDTH: f32 = 960.0;
 /// Canonical slide canvas height in typographic points / SVG units (16:9).
 pub const SLIDE_HEIGHT: f32 = 540.0;
 
-const SAFE_MARGIN_X: f32 = 64.0;
-const SAFE_RIGHT_X: f32 = SLIDE_WIDTH - SAFE_MARGIN_X;
-const SAFE_TOP_Y: f32 = 112.0;
-const SAFE_BOTTOM_Y: f32 = 484.0;
-const MIN_ELEMENT_W: f32 = 32.0;
-const MIN_ELEMENT_H: f32 = 24.0;
+pub(crate) const SAFE_MARGIN_X: f32 = 64.0;
+pub(crate) const SAFE_RIGHT_X: f32 = SLIDE_WIDTH - SAFE_MARGIN_X;
+pub(crate) const SAFE_TOP_Y: f32 = 112.0;
+pub(crate) const SAFE_BOTTOM_Y: f32 = 484.0;
+pub(crate) const MIN_ELEMENT_W: f32 = 32.0;
+pub(crate) const MIN_ELEMENT_H: f32 = 24.0;
 
 const PIE_PALETTE: [ColorRgba; 8] = [
     ColorRgba::rgb(37, 99, 235),
@@ -439,6 +442,12 @@ pub struct Slide {
     pub chart: Option<ChartSpec>,
     #[serde(default)]
     pub table: Option<Vec<Vec<String>>>,
+    #[serde(default = "default_transition_duration_ms")]
+    pub transition_duration_ms: u32,
+    #[serde(default)]
+    pub animations: Vec<ElementAnimation>,
+    #[serde(default)]
+    pub element_rotations: HashMap<u64, f32>,
 }
 
 fn resolve_target_indices(len: usize, indices: Option<&[usize]>) -> Vec<usize> {
@@ -487,6 +496,55 @@ impl Slide {
             elements: Vec::new(),
             chart: None,
             table: None,
+            transition_duration_ms: DEFAULT_TRANSITION_DURATION_MS,
+            animations: Vec::new(),
+            element_rotations: HashMap::new(),
+        }
+    }
+
+    /// Aligns elements matching `ids` using [`align_elements`].
+    pub fn align_elements_by_id(&mut self, ids: &[u64], mode: AlignMode) -> usize {
+        align_elements(&mut self.elements, ids, mode)
+    }
+
+    /// Distributes elements matching `ids` using [`distribute_elements`].
+    pub fn distribute_elements_by_id(&mut self, ids: &[u64], mode: DistributeMode) -> usize {
+        distribute_elements(&mut self.elements, ids, mode)
+    }
+
+    /// Returns this slide's transition kind and duration.
+    pub fn slide_transition(&self) -> SlideTransition {
+        SlideTransition::new(self.transition, self.transition_duration_ms)
+    }
+
+    /// Updates this slide's transition kind and duration.
+    pub fn set_slide_transition(&mut self, transition: SlideTransition) {
+        self.transition = transition.kind;
+        self.transition_duration_ms = transition.duration_ms;
+    }
+
+    /// Returns a deterministically sorted clone of this slide's animation timeline.
+    pub fn sorted_animations(&self) -> Vec<ElementAnimation> {
+        let mut out = self.animations.clone();
+        sort_animation_timeline(&mut out);
+        out
+    }
+
+    /// Returns the rotation angle in degrees for `element_id` (default `0.0`).
+    pub fn element_rotation(&self, element_id: u64) -> f32 {
+        self.element_rotations
+            .get(&element_id)
+            .copied()
+            .unwrap_or(0.0_f32)
+    }
+
+    /// Sets the rotation angle in degrees for `element_id`, removing near-zero entries.
+    pub fn set_element_rotation(&mut self, element_id: u64, deg: f32) {
+        let norm = normalize_rotation_deg(deg);
+        if norm.abs() < 1e-4_f32 {
+            self.element_rotations.remove(&element_id);
+        } else {
+            self.element_rotations.insert(element_id, norm);
         }
     }
 
@@ -933,17 +991,22 @@ impl Slide {
         }
 
         for el in &self.elements {
-            append_svg_element(&mut body, el);
+            let rot = self.element_rotation(el.id);
+            append_svg_element(&mut body, el, rot);
         }
 
         svg_document(SLIDE_WIDTH, SLIDE_HEIGHT, &body)
     }
 }
 
-fn append_svg_element(body: &mut String, el: &SlideElement) {
+fn append_svg_element(body: &mut String, el: &SlideElement, rotation_deg: f32) {
     let fill = el.fill.to_hash_hex();
     let stroke = el.stroke.to_hash_hex();
     let text_col = el.text_color.to_hash_hex();
+    let transform = svg_rotate_transform(el, rotation_deg);
+    if let Some(ref tf) = transform {
+        let _ = writeln!(body, "<g transform=\"{tf}\">");
+    }
 
     match el.shape {
         ShapeKind::Rectangle => {
@@ -1021,6 +1084,10 @@ fn append_svg_element(body: &mut String, el: &SlideElement) {
             el.font_size,
             xml_escape(&el.text)
         );
+    }
+
+    if transform.is_some() {
+        let _ = writeln!(body, "</g>");
     }
 }
 
@@ -1482,6 +1549,8 @@ pub struct Presentation {
     pub active_slide: usize,
     pub grid_snap: bool,
     pub grid_size: f32,
+    #[serde(default)]
+    pub master: Option<SlideMaster>,
 }
 
 impl Default for Presentation {
@@ -1511,7 +1580,54 @@ impl Presentation {
             active_slide: 0,
             grid_snap: true,
             grid_size: 16.0,
+            master: None,
         }
+    }
+
+    /// Adds a new slide configured with the given [`LayoutPreset`] and active master (if any).
+    pub fn add_slide_with_preset(&mut self, preset: LayoutPreset) -> usize {
+        let idx = self.slides.len() + 1;
+        let mut s = Slide::new(format!("Slide {idx}"), preset.to_slide_layout());
+        let master = self.master.clone().unwrap_or_default();
+        apply_layout_preset(&mut s, preset, &master);
+        self.slides.push(s);
+        self.active_slide = self.slides.len() - 1;
+        self.active_slide
+    }
+
+    /// Applies the presentation's [`SlideMaster`] (or default master) to a single slide.
+    pub fn apply_master_to_slide(&mut self, slide_idx: usize) -> bool {
+        let total = self.slides.len();
+        let Some(slide) = self.slides.get_mut(slide_idx) else {
+            return false;
+        };
+        let master = self.master.clone().unwrap_or_default();
+        apply_master_to_slide(&master, slide, slide_idx + 1, total);
+        true
+    }
+
+    /// Applies the presentation's [`SlideMaster`] (or default master) to every slide.
+    pub fn apply_master_to_all(&mut self) {
+        let total = self.slides.len();
+        let master = self.master.clone().unwrap_or_default();
+        for (i, slide) in self.slides.iter_mut().enumerate() {
+            apply_master_to_slide(&master, slide, i + 1, total);
+        }
+    }
+
+    /// Searches all slides (titles, subtitles, bullets, shapes, tables, notes).
+    pub fn find_text(&self, query: &str, case_sensitive: bool) -> Vec<FindMatch> {
+        find_in_deck(&self.slides, query, case_sensitive)
+    }
+
+    /// Replaces `query` with `replacement` across all slides.
+    pub fn replace_text(
+        &mut self,
+        query: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> ReplaceSummary {
+        replace_in_deck(&mut self.slides, query, replacement, case_sensitive)
     }
 
     pub fn add_slide(&mut self, layout: SlideLayout) -> usize {
@@ -1531,11 +1647,27 @@ impl Presentation {
         let mut copy = self.slides.get(idx)?.clone();
         copy.id = vellum_core::next_id();
         let mut gid_map: HashMap<u64, u64> = HashMap::new();
+        let mut id_map: HashMap<u64, u64> = HashMap::new();
         for el in &mut copy.elements {
-            el.id = vellum_core::next_id();
+            let old_id = el.id;
+            let new_id = vellum_core::next_id();
+            id_map.insert(old_id, new_id);
+            el.id = new_id;
             if let Some(old_gid) = el.group_id {
                 let new_gid = *gid_map.entry(old_gid).or_insert_with(vellum_core::next_id);
                 el.group_id = Some(new_gid);
+            }
+        }
+        let mut remapped_rotations = HashMap::new();
+        for (old_id, deg) in copy.element_rotations {
+            if let Some(&new_id) = id_map.get(&old_id) {
+                remapped_rotations.insert(new_id, deg);
+            }
+        }
+        copy.element_rotations = remapped_rotations;
+        for anim in &mut copy.animations {
+            if let Some(&new_id) = id_map.get(&anim.element_id) {
+                anim.element_id = new_id;
             }
         }
         let insert_at = idx + 1;
@@ -2361,5 +2493,250 @@ mod tests {
         let (oback, oiw) = Presentation::import_odp_with_warnings("Sub Test", &odp).unwrap();
         assert!(!oiw.is_empty());
         assert_eq!(oback.slides[0].subtitle, "My Subtitle");
+    }
+
+    #[test]
+    fn align_and_distribute_by_id_exact_and_edge_cases() {
+        let mut s = Slide::new("Align IDs", SlideLayout::Blank);
+        s.elements = vec![
+            mk_el(10, 40.0, 100.0, 80.0, 40.0, ShapeKind::Rectangle),
+            mk_el(20, 200.0, 160.0, 120.0, 60.0, ShapeKind::Rectangle),
+            mk_el(30, 500.0, 220.0, 100.0, 80.0, ShapeKind::Rectangle),
+        ];
+
+        // <3 elements edge case for distribute: no-op, returns 0.
+        let orig_x0 = s.elements[0].x;
+        let orig_x1 = s.elements[1].x;
+        assert_eq!(
+            s.distribute_elements_by_id(&[10, 20], DistributeMode::Horizontal),
+            0
+        );
+        assert!((s.elements[0].x - orig_x0).abs() < 0.001_f32);
+        assert!((s.elements[1].x - orig_x1).abs() < 0.001_f32);
+        assert_eq!(
+            s.distribute_elements_by_id(&[10], DistributeMode::Vertical),
+            0
+        );
+
+        // Horizontal distribute on 3 elements:
+        // start = 40, end = 600, span = 560, total_w = 300, gap = 130
+        // xs: 40, 250, 500
+        assert_eq!(
+            s.distribute_elements_by_id(&[10, 20, 30], DistributeMode::Horizontal),
+            3
+        );
+        assert!((s.elements[0].x - 40.0_f32).abs() < 0.01_f32);
+        assert!((s.elements[1].x - 250.0_f32).abs() < 0.01_f32);
+        assert!((s.elements[2].x - 500.0_f32).abs() < 0.01_f32);
+
+        // Vertical distribute on 3 elements:
+        // start = 100, end = 300, span = 200, total_h = 180, gap = 10
+        // ys: 100, 150, 220
+        assert_eq!(
+            s.distribute_elements_by_id(&[10, 20, 30], DistributeMode::Vertical),
+            3
+        );
+        assert!((s.elements[0].y - 100.0_f32).abs() < 0.01_f32);
+        assert!((s.elements[1].y - 150.0_f32).abs() < 0.01_f32);
+        assert!((s.elements[2].y - 220.0_f32).abs() < 0.01_f32);
+
+        // Align modes on selection.
+        assert_eq!(s.align_elements_by_id(&[10, 20], AlignMode::Left), 2);
+        assert!((s.elements[0].x - 40.0_f32).abs() < 0.01_f32);
+        assert!((s.elements[1].x - 40.0_f32).abs() < 0.01_f32);
+
+        assert_eq!(s.align_elements_by_id(&[10, 30], AlignMode::Right), 2);
+        // right = 500 + 100 = 600 -> el 10 x = 520, el 30 x = 500
+        assert!((s.elements[0].x - 520.0_f32).abs() < 0.01_f32);
+        assert!((s.elements[2].x - 500.0_f32).abs() < 0.01_f32);
+
+        assert_eq!(s.align_elements_by_id(&[10, 20], AlignMode::Top), 2);
+        assert!((s.elements[0].y - 100.0_f32).abs() < 0.01_f32);
+        assert!((s.elements[1].y - 100.0_f32).abs() < 0.01_f32);
+
+        assert_eq!(s.align_elements_by_id(&[10, 30], AlignMode::Bottom), 2);
+        // bottom = 220 + 80 = 300 -> el 10 y = 260, el 30 y = 220
+        assert!((s.elements[0].y - 260.0_f32).abs() < 0.01_f32);
+        assert!((s.elements[2].y - 220.0_f32).abs() < 0.01_f32);
+
+        // Single element CenterH / MiddleV snaps to 960x540 canvas center.
+        assert_eq!(s.align_elements_by_id(&[10], AlignMode::CenterH), 1);
+        assert!((s.elements[0].x + s.elements[0].w * 0.5_f32 - 480.0_f32).abs() < 0.01_f32);
+        assert_eq!(s.align_elements_by_id(&[10], AlignMode::MiddleV), 1);
+        assert!((s.elements[0].y + s.elements[0].h * 0.5_f32 - 270.0_f32).abs() < 0.01_f32);
+    }
+
+    #[test]
+    fn slide_master_layout_presets_and_json_backwards_compat() {
+        let mut deck = Presentation::new("Master Deck");
+        let mut master = SlideMaster::midnight();
+        master.header_text = "ACME Confidential".into();
+        master.footer_text = "Q4 Strategy".into();
+        master.show_slide_number = true;
+        deck.master = Some(master.clone());
+
+        deck.apply_master_to_all();
+        assert_eq!(deck.slides[0].background_override, Some(master.background));
+        let chrome_count = deck.slides[0]
+            .elements
+            .iter()
+            .filter(|e| e.group_id == Some(MASTER_CHROME_GROUP_ID))
+            .count();
+        assert_eq!(chrome_count, 3);
+
+        // Re-applying master must be idempotent.
+        deck.apply_master_to_slide(0);
+        let chrome_count_after = deck.slides[0]
+            .elements
+            .iter()
+            .filter(|e| e.group_id == Some(MASTER_CHROME_GROUP_ID))
+            .count();
+        assert_eq!(chrome_count_after, 3);
+
+        // Layout presets map cleanly and populate expected placeholders.
+        for preset in LayoutPreset::ALL {
+            let idx = deck.add_slide_with_preset(preset);
+            assert_eq!(deck.slides[idx].layout, preset.to_slide_layout());
+        }
+        let two_content_idx = 2 + 2; // Title(2), TitleAndContent(3), TwoContent(4)
+        assert_eq!(deck.slides[two_content_idx].elements.len(), 2);
+        let comparison_idx = 2 + 5; // Comparison(7)
+        assert_eq!(deck.slides[comparison_idx].elements.len(), 4);
+
+        // Backwards compatibility: deserialize legacy JSON without new fields.
+        let mut val = serde_json::to_value(&deck).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("master");
+        for slide_val in obj.get_mut("slides").unwrap().as_array_mut().unwrap() {
+            let sobj = slide_val.as_object_mut().unwrap();
+            sobj.remove("transition_duration_ms");
+            sobj.remove("animations");
+            sobj.remove("element_rotations");
+        }
+        let restored: Presentation = serde_json::from_value(val).unwrap();
+        assert!(restored.master.is_none());
+        assert_eq!(
+            restored.slides[0].transition_duration_ms,
+            DEFAULT_TRANSITION_DURATION_MS
+        );
+        assert!(restored.slides[0].animations.is_empty());
+        assert!(restored.slides[0].element_rotations.is_empty());
+    }
+
+    #[test]
+    fn animation_timeline_eval_midpoint_and_clamping() {
+        let mut s = Slide::new("Timeline", SlideLayout::Blank);
+        s.set_slide_transition(SlideTransition::new(TransitionKind::Zoom, 500));
+        assert_eq!(s.slide_transition().kind, TransitionKind::Zoom);
+        assert_eq!(s.slide_transition().duration_ms, 500);
+
+        let a1 = ElementAnimation::new(2, AnimationKind::FlyInLeft, 2, 200, 400);
+        let a2 = ElementAnimation::new(1, AnimationKind::FadeIn, 1, 100, 400);
+        let a3 = ElementAnimation::new(3, AnimationKind::Pulse, 1, 100, 400);
+        s.animations = vec![a1.clone(), a2.clone(), a3.clone()];
+        let sorted = s.sorted_animations();
+        assert_eq!(sorted[0].element_id, 1);
+        assert_eq!(sorted[1].element_id, 3);
+        assert_eq!(sorted[2].element_id, 2);
+
+        // Before delay: clamped to initial state.
+        let (alpha0, dx0, dy0, sc0) = eval_animation_progress(&a1, 0);
+        assert!((alpha0 - 0.0_f32).abs() < 1e-4_f32);
+        assert!((dx0 - (-120.0_f32)).abs() < 1e-4_f32);
+        assert!((dy0 - 0.0_f32).abs() < 1e-4_f32);
+        assert!((sc0 - 1.0_f32).abs() < 1e-4_f32);
+
+        // Midpoint of a1 (delay=200, dur=400 -> t=0.5, eased=0.875).
+        let (alpha_mid, dx_mid, _, _) = eval_animation_progress(&a1, 400);
+        assert!((alpha_mid - 0.875_f32).abs() < 1e-3_f32);
+        assert!((dx_mid - (-15.0_f32)).abs() < 0.05_f32);
+
+        // After end: clamped to resting state.
+        let (alpha_end, dx_end, dy_end, sc_end) = eval_animation_progress(&a1, 9999);
+        assert!((alpha_end - 1.0_f32).abs() < 1e-4_f32);
+        assert!(dx_end.abs() < 1e-4_f32);
+        assert!(dy_end.abs() < 1e-4_f32);
+        assert!((sc_end - 1.0_f32).abs() < 1e-4_f32);
+
+        // Pulse peaks at midpoint (1.12) and returns to 1.0 at start/end.
+        assert!((eval_animation_progress(&a3, 100).3 - 1.0_f32).abs() < 1e-4_f32);
+        assert!((eval_animation_progress(&a3, 300).3 - 1.12_f32).abs() < 1e-3_f32);
+        assert!((eval_animation_progress(&a3, 500).3 - 1.0_f32).abs() < 1e-4_f32);
+    }
+
+    #[test]
+    fn rotation_svg_transform_aspect_resize_and_find_replace() {
+        let mut s = Slide::new("Alpha Overview", SlideLayout::TitleAndContent);
+        s.subtitle = "alpha launch plan".into();
+        s.bullets = vec!["Deploy ALPHA nodes".into()];
+        s.notes = "Mention alpha milestone twice: alpha!".into();
+        s.table = Some(vec![vec!["Phase".into(), "alpha".into()]]);
+
+        let mut el = mk_el(42, 100.0, 100.0, 200.0, 100.0, ShapeKind::Rectangle);
+        el.text = "Alpha Box".into();
+        resize_preserving_aspect(&mut el, 300.0, 0.0, true);
+        assert!((el.w - 300.0_f32).abs() < 0.01_f32);
+        assert!((el.h - 150.0_f32).abs() < 0.01_f32);
+
+        s.elements.push(el.clone());
+        s.set_element_rotation(42, 90.0);
+        let corners = rotated_bounding_corners(&el, 90.0);
+        // Center is (250, 175); rotating TL(100,100) by +90 deg gives (325, 25).
+        assert!((corners[0].0 - 325.0_f32).abs() < 0.1_f32);
+        assert!((corners[0].1 - 25.0_f32).abs() < 0.1_f32);
+        let aabb = rotated_aabb(&el, 90.0);
+        assert!((aabb.w - 150.0_f32).abs() < 0.1_f32);
+        assert!((aabb.h - 300.0_f32).abs() < 0.1_f32);
+
+        let svg = s.to_svg(&DeckTheme::vellum_light());
+        assert!(svg.contains("transform=\"rotate(90.0 250.0 175.0)\""));
+        assert!(svg.contains("</g>"));
+
+        let mut deck = Presentation::new("Search Test");
+        deck.slides = vec![s];
+        let found = deck.find_text("alpha", false);
+        assert_eq!(found.len(), 6);
+        let summary = deck.replace_text("alpha", "Beta", false);
+        assert_eq!(summary.slides_affected, 1);
+        assert_eq!(summary.total_replacements, 7);
+        assert_eq!(deck.slides[0].title, "Beta Overview");
+        assert_eq!(deck.slides[0].notes, "Mention Beta milestone twice: Beta!");
+        assert_eq!(deck.slides[0].table.as_ref().unwrap()[0][1], "Beta");
+        assert!(deck.find_text("alpha", false).is_empty());
+    }
+
+    #[test]
+    fn large_deck_100_slides_find_replace_and_export_stress() {
+        let mut deck = Presentation::new("Stress Deck");
+        deck.slides.clear();
+        for i in 0..100 {
+            let mut s = Slide::new(format!("Slide {i}: Legacy"), SlideLayout::TitleAndContent);
+            s.bullets = vec![format!("Legacy bullet {i}"), "Keep intact".into()];
+            s.notes = format!("Legacy note {i}");
+            let el = mk_el(
+                i as u64 + 1,
+                80.0,
+                260.0,
+                140.0,
+                50.0,
+                ShapeKind::RoundedRect,
+            );
+            s.elements.push(el);
+            s.set_element_rotation(i as u64 + 1, (i % 45) as f32);
+            deck.slides.push(s);
+        }
+
+        let summary = deck.replace_text("Legacy", "Modern", true);
+        assert_eq!(summary.slides_affected, 100);
+        assert_eq!(summary.total_replacements, 300);
+
+        let svg0 = deck.slides[10].to_svg(&deck.theme);
+        assert!(svg0.contains("Modern"));
+        assert!(svg0.contains("transform=\"rotate("));
+
+        let pdf = deck.to_pdf();
+        assert_eq!(pdf.pages.len(), 100);
+        let bytes = pdf.to_bytes().unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.4"));
     }
 }

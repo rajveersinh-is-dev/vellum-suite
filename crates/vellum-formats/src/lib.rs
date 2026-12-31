@@ -7,6 +7,12 @@
 //! floods, DOCTYPE declarations, and total uncompressed size limits.
 //! Macros and embedded executables are NEVER executed or extracted.
 
+mod mime_pim;
+mod ooxml_rich;
+
+pub use mime_pim::*;
+pub use ooxml_rich::*;
+
 use quick_xml::Reader;
 use quick_xml::escape::unescape;
 use quick_xml::events::{BytesCData, BytesRef, BytesText, Event};
@@ -21,8 +27,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 // Safety limits for untrusted archives, XML, and spreadsheet grids.
 const MAX_XML_EVENTS: usize = 500_000;
-const MAX_ZIP_COMPRESSION_RATIO: u64 = 200;
-const ZIP_RATIO_CHECK_THRESHOLD: u64 = 1024 * 1024;
+pub(crate) const MAX_ZIP_COMPRESSION_RATIO: u64 = 200;
+pub(crate) const ZIP_RATIO_CHECK_THRESHOLD: u64 = 1024 * 1024;
 const MAX_XLSX_ROWS: usize = 100_000;
 const MAX_XLSX_COLS: usize = 1_024;
 const MAX_XLSX_DENSE_CELLS: usize = 250_000;
@@ -82,7 +88,7 @@ fn read_zip_entry_text_bounded<R: Read>(
 }
 
 /// Safely reads an entry from a ZIP archive into UTF-8 text with strict bounds.
-fn safe_read_zip_text<R: Read + std::io::Seek>(
+pub(crate) fn safe_read_zip_text<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
     total_read: &mut u64,
@@ -94,7 +100,7 @@ fn safe_read_zip_text<R: Read + std::io::Seek>(
     read_zip_entry_text_bounded(&mut entry, name, total_read)
 }
 
-fn open_safe_zip(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>> {
+pub(crate) fn open_safe_zip(bytes: &[u8]) -> Result<ZipArchive<Cursor<&[u8]>>> {
     let archive = ZipArchive::new(Cursor::new(bytes))
         .map_err(|e| VellumError::Format(format!("Invalid ZIP/Office archive: {e}")))?;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
@@ -182,7 +188,7 @@ pub fn audit_office_package(bytes: &[u8]) -> Result<PackageAudit> {
     Ok(audit)
 }
 
-fn write_zip_entries(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+pub(crate) fn write_zip_entries(entries: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut writer = ZipWriter::new(&mut cursor);
@@ -242,18 +248,18 @@ pub fn xml_escape(s: &str) -> String {
     out
 }
 
-fn xml_text_unescape(t: &BytesText<'_>) -> String {
+pub(crate) fn xml_text_unescape(t: &BytesText<'_>) -> String {
     let raw = t.xml10_content();
     unescape(&raw)
         .map(|c| c.into_owned())
         .unwrap_or_else(|_| raw.into_owned())
 }
 
-fn xml_cdata_text(c: &BytesCData<'_>) -> String {
+pub(crate) fn xml_cdata_text(c: &BytesCData<'_>) -> String {
     c.xml10_content().into_owned()
 }
 
-fn decode_general_ref(gr: &BytesRef<'_>) -> String {
+pub(crate) fn decode_general_ref(gr: &BytesRef<'_>) -> String {
     if let Ok(Some(ch)) = gr.resolve_char_ref() {
         return ch.to_string();
     }
@@ -268,12 +274,12 @@ fn decode_general_ref(gr: &BytesRef<'_>) -> String {
     }
 }
 
-fn local_name(full: &str) -> &str {
+pub(crate) fn local_name(full: &str) -> &str {
     full.rsplit_once(':').map(|(_, l)| l).unwrap_or(full)
 }
 
 /// Reads the next XML event while enforcing event-count limits and rejecting DOCTYPE.
-fn read_xml_event<'a>(
+pub(crate) fn read_xml_event<'a>(
     reader: &mut Reader<&'a [u8]>,
     events: &mut usize,
     ctx: &str,
@@ -318,14 +324,14 @@ fn has_external_rel(rels_xml: &str) -> Result<bool> {
     Ok(false)
 }
 
-struct OoxmlRel {
-    id: String,
-    rel_type: String,
-    target: String,
-    external: bool,
+pub(crate) struct OoxmlRel {
+    pub(crate) id: String,
+    pub(crate) rel_type: String,
+    pub(crate) target: String,
+    pub(crate) external: bool,
 }
 
-fn parse_ooxml_rels(rels_xml: &str) -> Result<Vec<OoxmlRel>> {
+pub(crate) fn parse_ooxml_rels(rels_xml: &str) -> Result<Vec<OoxmlRel>> {
     let mut reader = Reader::from_str(rels_xml);
     let mut events = 0usize;
     let mut rels = Vec::new();
@@ -364,7 +370,7 @@ fn parse_ooxml_rels(rels_xml: &str) -> Result<Vec<OoxmlRel>> {
 
 /// Resolves an OOXML relationship target relative to `base_dir` (e.g. `"word"` or `"ppt/slides"`).
 /// Returns `None` for external URLs or paths that escape the archive root.
-fn resolve_ooxml_target(base_dir: &str, target: &str) -> Option<String> {
+pub(crate) fn resolve_ooxml_target(base_dir: &str, target: &str) -> Option<String> {
     let normalized = target.replace('\\', "/");
     if normalized.contains("://") || normalized.contains('\0') {
         return None;
@@ -1478,7 +1484,7 @@ pub struct SheetData {
     pub rows: Vec<Vec<String>>,
 }
 
-fn col_to_a1(col: usize) -> String {
+pub(crate) fn col_to_a1(col: usize) -> String {
     let mut n = col + 1;
     let mut s = String::new();
     while n > 0 {
@@ -1491,7 +1497,7 @@ fn col_to_a1(col: usize) -> String {
 
 /// Sanitizes an Excel worksheet name: replaces forbidden chars, enforces 31-char max,
 /// and deduplicates case-insensitively.
-fn sanitize_xlsx_sheet_name(raw: &str, used_lower: &mut Vec<String>) -> String {
+pub(crate) fn sanitize_xlsx_sheet_name(raw: &str, used_lower: &mut Vec<String>) -> String {
     let mut base: String = raw
         .chars()
         .map(|c| match c {
@@ -2266,7 +2272,7 @@ pub struct SlideTextData {
     pub notes: String,
 }
 
-fn extract_drawing_paragraphs(xml: &str) -> Result<Vec<String>> {
+pub(crate) fn extract_drawing_paragraphs(xml: &str) -> Result<Vec<String>> {
     let mut r = Reader::from_str(xml);
     let mut events = 0usize;
     let mut out = Vec::new();
@@ -2904,7 +2910,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_quoted_printable(input: &str, underscore_is_space: bool) -> Vec<u8> {
+pub(crate) fn decode_quoted_printable(input: &str, underscore_is_space: bool) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2959,7 +2965,7 @@ fn decode_rfc2047_word(token: &str) -> Option<String> {
     }
 }
 
-fn decode_rfc2047(input: &str) -> String {
+pub(crate) fn decode_rfc2047(input: &str) -> String {
     let mut out = String::new();
     let mut rest = input;
     let mut prev_was_encoded = false;
