@@ -1,12 +1,14 @@
 //! Pure-Rust relational database engine with SQLite-compatible SQL syntax:
-//! CREATE/DROP/ALTER TABLE, PRIMARY/FOREIGN KEY, UNIQUE, NOT NULL, validation
-//! rules, indexes, transactions (BEGIN/COMMIT/ROLLBACK), INNER/LEFT JOIN,
-//! GROUP BY + HAVING, DISTINCT, WHERE (AND/OR/LIKE/IS NULL/IN/BETWEEN),
-//! ORDER BY, LIMIT, aggregates (COUNT/SUM/AVG/MIN/MAX), CSV/SQL import-export,
-//! and multi-statement SQL script execution.
+//! CREATE/DROP/ALTER TABLE, PRIMARY/FOREIGN KEY, UNIQUE, NOT NULL, DEFAULT,
+//! validation rules, indexes, transactions (BEGIN/COMMIT/ROLLBACK),
+//! INNER/LEFT JOIN (hash equi-join), GROUP BY + HAVING, DISTINCT,
+//! WHERE (AND/OR/NOT/LIKE/IS NULL/IN/BETWEEN/parens), ORDER BY, LIMIT,
+//! aggregates (COUNT/SUM/AVG/MIN/MAX), parameterized execution,
+//! CSV/SQL import-export, and multi-statement SQL script execution.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use vellum_core::{Result, VellumError, csv_escape, csv_parse};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,7 +75,8 @@ impl Value {
         match self {
             Self::Null => "NULL".to_string(),
             Self::Integer(v) => v.to_string(),
-            Self::Real(v) => format!("{v}"),
+            Self::Real(v) if v.is_finite() => format!("{v}"),
+            Self::Real(_) => "NULL".to_string(),
             Self::Text(s) => format!("'{}'", s.replace('\'', "''")),
             Self::Boolean(b) => if *b { "1" } else { "0" }.to_string(),
         }
@@ -82,27 +85,23 @@ impl Value {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Integer(v) => Some(*v as f64),
-            Self::Real(v) => Some(*v),
+            Self::Real(v) if v.is_finite() => Some(*v),
+            Self::Real(_) => None,
             Self::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),
-            Self::Text(s) => s.trim().parse::<f64>().ok(),
+            Self::Text(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
             Self::Null => None,
         }
     }
 
-    pub fn cmp_order(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
+    pub fn cmp_order(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Null, Self::Null) => Ordering::Equal,
             (Self::Null, _) => Ordering::Less,
             (_, Self::Null) => Ordering::Greater,
             (Self::Integer(a), Self::Integer(b)) => a.cmp(b),
-            (Self::Real(a), Self::Real(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-            (Self::Integer(a), Self::Real(b)) => {
-                (*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal)
-            }
-            (Self::Real(a), Self::Integer(b)) => {
-                a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal)
-            }
+            (Self::Real(a), Self::Real(b)) => a.total_cmp(b),
+            (Self::Integer(a), Self::Real(b)) => (*a as f64).total_cmp(b),
+            (Self::Real(a), Self::Integer(b)) => a.total_cmp(&(*b as f64)),
             (Self::Boolean(a), Self::Boolean(b)) => a.cmp(b),
             (a, b) => a
                 .as_display()
@@ -121,10 +120,10 @@ impl Value {
                 .parse::<i64>()
                 .map(Self::Integer)
                 .unwrap_or_else(|_| Self::Text(t.to_string())),
-            ColumnType::Real => t
-                .parse::<f64>()
-                .map(Self::Real)
-                .unwrap_or_else(|_| Self::Text(t.to_string())),
+            ColumnType::Real => match t.parse::<f64>() {
+                Ok(v) if v.is_finite() => Self::Real(v),
+                _ => Self::Text(t.to_string()),
+            },
             ColumnType::Boolean => match t.to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" | "y" => Self::Boolean(true),
                 "false" | "0" | "no" | "n" => Self::Boolean(false),
@@ -133,6 +132,71 @@ impl Value {
             _ => Self::Text(raw.to_string()),
         }
     }
+}
+
+/// SQL 3-valued comparison: returns `None` when either operand is `NULL`.
+fn sql_cmp(a: &Value, b: &Value) -> Option<Ordering> {
+    if matches!(a, Value::Null) || matches!(b, Value::Null) {
+        None
+    } else {
+        Some(a.cmp_order(b))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum GroupKey {
+    Null,
+    Integer(i64),
+    Real(u64),
+    Boolean(bool),
+    Text(String),
+}
+
+impl GroupKey {
+    fn from_value(v: &Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Integer(i) => Self::Integer(*i),
+            Value::Real(f) if f.is_finite() => {
+                let norm = if *f == 0.0 { 0.0 } else { *f };
+                Self::Real(norm.to_bits())
+            }
+            Value::Real(_) => Self::Null,
+            Value::Boolean(b) => Self::Boolean(*b),
+            Value::Text(s) => Self::Text(s.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum JoinKey {
+    Int(i64),
+    Real(u64),
+    Bool(bool),
+    Text(String),
+}
+
+fn to_join_key(v: &Value, force_real: bool) -> Option<JoinKey> {
+    match v {
+        Value::Null => None,
+        Value::Integer(i) if force_real => {
+            let f = *i as f64;
+            let norm = if f == 0.0 { 0.0 } else { f };
+            Some(JoinKey::Real(norm.to_bits()))
+        }
+        Value::Integer(i) => Some(JoinKey::Int(*i)),
+        Value::Real(f) if f.is_finite() => {
+            let norm = if *f == 0.0 { 0.0 } else { *f };
+            Some(JoinKey::Real(norm.to_bits()))
+        }
+        Value::Real(_) => None,
+        Value::Boolean(b) => Some(JoinKey::Bool(*b)),
+        Value::Text(s) => Some(JoinKey::Text(s.to_lowercase())),
+    }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,21 +227,20 @@ pub struct Table {
 
 impl Table {
     pub fn column_index(&self, name: &str) -> Option<usize> {
-        let clean = name.trim_matches('"');
+        let clean = unquote_ident(name);
         if let Some(p) = self
             .columns
             .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(clean))
+            .position(|c| c.name.eq_ignore_ascii_case(&clean))
         {
             return Some(p);
         }
-        // Support qualified table.col lookup
         if let Some((_, bare)) = clean.rsplit_once('.') {
-            let b = bare.trim_matches('"');
+            let b = unquote_ident(bare);
             return self
                 .columns
                 .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(b));
+                .position(|c| c.name.eq_ignore_ascii_case(&b));
         }
         None
     }
@@ -206,21 +269,81 @@ impl Table {
         out
     }
 
+    /// Imports CSV rows mapped by header column names while enforcing single-table constraints.
     pub fn import_csv(&mut self, csv_text: &str) -> Result<usize> {
         let parsed = csv_parse(csv_text);
         if parsed.is_empty() {
             return Ok(0);
         }
-        let mut count = 0;
+        let header = &parsed[0];
+        let mut col_map: Vec<Option<usize>> = Vec::with_capacity(self.columns.len());
+        let mut matched_any = false;
+        for col in &self.columns {
+            let idx = header
+                .iter()
+                .position(|h| h.trim().eq_ignore_ascii_case(&col.name));
+            if idx.is_some() {
+                matched_any = true;
+            }
+            col_map.push(idx);
+        }
+        // Fallback to positional mapping only if no header names match.
+        if !matched_any {
+            col_map = (0..self.columns.len())
+                .map(|i| (i < header.len()).then_some(i))
+                .collect();
+        }
+
+        let mut candidate_rows = Vec::with_capacity(parsed.len().saturating_sub(1));
         for record in parsed.iter().skip(1) {
             let mut row = Vec::with_capacity(self.columns.len());
-            for (i, col) in self.columns.iter().enumerate() {
-                let raw = record.get(i).map(|s| s.as_str()).unwrap_or("");
-                row.push(Value::parse_for_type(raw, &col.col_type));
+            for (ci, col) in self.columns.iter().enumerate() {
+                let val = match col_map[ci] {
+                    Some(hi) => {
+                        let raw = record.get(hi).map(|s| s.as_str()).unwrap_or("");
+                        if raw.is_empty() {
+                            col.default_value
+                                .as_deref()
+                                .map(|d| parse_sql_value(d, &col.col_type))
+                                .unwrap_or(Value::Null)
+                        } else {
+                            Value::parse_for_type(raw, &col.col_type)
+                        }
+                    }
+                    None => col
+                        .default_value
+                        .as_deref()
+                        .map(|d| parse_sql_value(d, &col.col_type))
+                        .unwrap_or(Value::Null),
+                };
+                if col.not_null && matches!(val, Value::Null) {
+                    return Err(VellumError::Validation(format!(
+                        "CSV import failed: column '{}' cannot be NULL",
+                        col.name
+                    )));
+                }
+                if let Some(rule) = &col.validation_rule {
+                    check_validation_rule(&col.name, &val, rule)?;
+                }
+                if (col.primary_key || col.unique) && !matches!(val, Value::Null) {
+                    let dup_existing = self.rows.iter().any(|r| r.get(ci) == Some(&val));
+                    let dup_new = candidate_rows
+                        .iter()
+                        .any(|r: &Vec<Value>| r.get(ci) == Some(&val));
+                    if dup_existing || dup_new {
+                        return Err(VellumError::Validation(format!(
+                            "CSV import failed: duplicate value '{}' for unique/PK column '{}'",
+                            val.as_display(),
+                            col.name
+                        )));
+                    }
+                }
+                row.push(val);
             }
-            self.rows.push(row);
-            count += 1;
+            candidate_rows.push(row);
         }
+        let count = candidate_rows.len();
+        self.rows.extend(candidate_rows);
         Ok(count)
     }
 }
@@ -263,6 +386,15 @@ pub struct QueryResult {
     pub affected_rows: usize,
 }
 
+#[derive(Debug, Clone)]
+struct TxSnapshot {
+    tables: BTreeMap<String, Table>,
+    saved_queries: Vec<SavedQuery>,
+    forms: Vec<FormDef>,
+    reports: Vec<ReportDef>,
+    relationships: Vec<Relationship>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Database {
     pub name: String,
@@ -272,7 +404,7 @@ pub struct Database {
     pub reports: Vec<ReportDef>,
     pub relationships: Vec<Relationship>,
     #[serde(skip)]
-    tx_snapshot: Option<BTreeMap<String, Table>>,
+    tx_snapshot: Option<TxSnapshot>,
 }
 
 impl Database {
@@ -296,7 +428,13 @@ impl Database {
         if self.tx_snapshot.is_some() {
             return Err(VellumError::Database("Transaction already active".into()));
         }
-        self.tx_snapshot = Some(self.tables.clone());
+        self.tx_snapshot = Some(TxSnapshot {
+            tables: self.tables.clone(),
+            saved_queries: self.saved_queries.clone(),
+            forms: self.forms.clone(),
+            reports: self.reports.clone(),
+            relationships: self.relationships.clone(),
+        });
         Ok(())
     }
 
@@ -311,7 +449,11 @@ impl Database {
         let Some(snap) = self.tx_snapshot.take() else {
             return Err(VellumError::Database("No active transaction".into()));
         };
-        self.tables = snap;
+        self.tables = snap.tables;
+        self.saved_queries = snap.saved_queries;
+        self.forms = snap.forms;
+        self.reports = snap.reports;
+        self.relationships = snap.relationships;
         Ok(())
     }
 
@@ -370,36 +512,37 @@ impl Database {
             if let Some(rule) = &col.validation_rule {
                 check_validation_rule(&col.name, val, rule)?;
             }
-            if (col.primary_key || col.unique) && !matches!(val, Value::Null) {
-                if table.rows.iter().any(|r| r.get(i) == Some(val)) {
-                    return Err(VellumError::Validation(format!(
-                        "Duplicate value '{}' for unique/PK column '{}'",
-                        val.as_display(),
-                        col.name
-                    )));
-                }
+            if (col.primary_key || col.unique)
+                && !matches!(val, Value::Null)
+                && table.rows.iter().any(|r| r.get(i) == Some(val))
+            {
+                return Err(VellumError::Validation(format!(
+                    "Duplicate value '{}' for unique/PK column '{}'",
+                    val.as_display(),
+                    col.name
+                )));
             }
-            if let Some(fk) = &col.foreign_key {
-                if !matches!(val, Value::Null) {
-                    let target = self.get_table(&fk.table).ok_or_else(|| {
-                        VellumError::Database(format!("FK target table '{}' not found", fk.table))
-                    })?;
-                    let target_col = target.column_index(&fk.column).ok_or_else(|| {
-                        VellumError::Database(format!(
-                            "FK target column '{}.{}' not found",
-                            fk.table, fk.column
-                        ))
-                    })?;
-                    if !target.rows.iter().any(|r| r.get(target_col) == Some(val)) {
-                        return Err(VellumError::Validation(format!(
-                            "Foreign key constraint failed: {}.{} = '{}' not found in {}.{}",
-                            table.name,
-                            col.name,
-                            val.as_display(),
-                            fk.table,
-                            fk.column
-                        )));
-                    }
+            if let Some(fk) = &col.foreign_key
+                && !matches!(val, Value::Null)
+            {
+                let target = self.get_table(&fk.table).ok_or_else(|| {
+                    VellumError::Database(format!("FK target table '{}' not found", fk.table))
+                })?;
+                let target_col = target.column_index(&fk.column).ok_or_else(|| {
+                    VellumError::Database(format!(
+                        "FK target column '{}.{}' not found",
+                        fk.table, fk.column
+                    ))
+                })?;
+                if !target.rows.iter().any(|r| r.get(target_col) == Some(val)) {
+                    return Err(VellumError::Validation(format!(
+                        "Foreign key constraint failed: {}.{} = '{}' not found in {}.{}",
+                        table.name,
+                        col.name,
+                        val.as_display(),
+                        fk.table,
+                        fk.column
+                    )));
                 }
             }
         }
@@ -415,12 +558,13 @@ impl Database {
             "-- Exported by Vellum Base (SQLite compatible)\nPRAGMA foreign_keys = ON;\n\n",
         );
         for table in self.tables.values() {
-            out.push_str(&format!("CREATE TABLE \"{}\" (\n", table.name));
+            let qt = quote_ident(&table.name);
+            out.push_str(&format!("CREATE TABLE {qt} (\n"));
             let defs: Vec<String> = table
                 .columns
                 .iter()
                 .map(|c| {
-                    let mut s = format!("    \"{}\" {}", c.name, c.col_type.sql_name());
+                    let mut s = format!("    {} {}", quote_ident(&c.name), c.col_type.sql_name());
                     if c.primary_key {
                         s.push_str(" PRIMARY KEY");
                     }
@@ -430,8 +574,15 @@ impl Database {
                     if c.unique && !c.primary_key {
                         s.push_str(" UNIQUE");
                     }
+                    if let Some(def) = &c.default_value {
+                        s.push_str(&format!(" DEFAULT {def}"));
+                    }
                     if let Some(fk) = &c.foreign_key {
-                        s.push_str(&format!(" REFERENCES \"{}\"(\"{}\")", fk.table, fk.column));
+                        s.push_str(&format!(
+                            " REFERENCES {}({})",
+                            quote_ident(&fk.table),
+                            quote_ident(&fk.column)
+                        ));
                     }
                     s
                 })
@@ -439,9 +590,10 @@ impl Database {
             out.push_str(&defs.join(",\n"));
             out.push_str("\n);\n");
             for idx in &table.indexes {
+                let idx_name = quote_ident(&format!("idx_{}_{}", table.name, idx));
                 out.push_str(&format!(
-                    "CREATE INDEX \"idx_{}_{}\" ON \"{}\"(\"{}\");\n",
-                    table.name, idx, table.name, idx
+                    "CREATE INDEX {idx_name} ON {qt}({});\n",
+                    quote_ident(idx)
                 ));
             }
             for row in &table.rows {
@@ -450,45 +602,61 @@ impl Database {
                     .map(|v| v.to_sql_literal())
                     .collect::<Vec<_>>()
                     .join(", ");
-                out.push_str(&format!(
-                    "INSERT INTO \"{}\" VALUES ({vals});\n",
-                    table.name
-                ));
+                out.push_str(&format!("INSERT INTO {qt} VALUES ({vals});\n"));
             }
             out.push('\n');
         }
         out
     }
 
-    /// Executes a multi-statement SQL script (e.g., SQLite `.sql` dump).
-    /// Safely ignores comments (`--`) and `PRAGMA` lines.
+    /// Executes a multi-statement SQL script atomically (unless the script manages
+    /// its own transaction or a transaction is already active), stripping `--` and
+    /// `/* ... */` comments outside quotes and ignoring `PRAGMA` statements.
     pub fn execute_script(&mut self, script: &str) -> Result<usize> {
-        let mut cleaned = String::new();
-        for line in script.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("--") || trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.to_ascii_uppercase().starts_with("PRAGMA ") {
-                continue;
-            }
-            cleaned.push_str(line);
-            cleaned.push('\n');
+        let cleaned = strip_sql_comments(script);
+        let stmts: Vec<String> = split_statements(&cleaned)
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !starts_with_word_ci(s, "PRAGMA"))
+            .collect();
+
+        let manages_tx = stmts.iter().any(|s| {
+            let up = s.trim_end_matches(';').trim().to_ascii_uppercase();
+            matches!(
+                up.as_str(),
+                "BEGIN" | "BEGIN TRANSACTION" | "COMMIT" | "END" | "ROLLBACK"
+            )
+        });
+        let started_tx = !self.in_transaction() && !manages_tx && !stmts.is_empty();
+        if started_tx {
+            self.begin_transaction()?;
         }
+
         let mut count = 0usize;
-        for stmt in split_statements(&cleaned) {
-            let s = stmt.trim();
-            if s.is_empty() {
-                continue;
+        for s in &stmts {
+            if let Err(e) = self.execute_sql(s) {
+                if started_tx && self.in_transaction() {
+                    let _ = self.rollback();
+                }
+                return Err(e);
             }
-            self.execute_sql(s)?;
             count += 1;
+        }
+        if started_tx && self.in_transaction() {
+            self.commit()?;
         }
         Ok(count)
     }
 
+    /// Executes a SQL statement with `?` placeholders safely bound to `params`.
+    pub fn execute_sql_params(&mut self, sql: &str, params: &[Value]) -> Result<QueryResult> {
+        let bound = bind_sql_params(sql, params)?;
+        self.execute_sql(&bound)
+    }
+
     pub fn execute_sql(&mut self, sql: &str) -> Result<QueryResult> {
-        let stmt = sql.trim().trim_end_matches(';').trim();
+        let cleaned = strip_sql_comments(sql);
+        let stmt = cleaned.trim().trim_end_matches(';').trim();
         if stmt.is_empty() {
             return Ok(QueryResult {
                 columns: vec![],
@@ -500,60 +668,44 @@ impl Database {
         let upper = stmt.to_ascii_uppercase();
         if upper == "BEGIN" || upper == "BEGIN TRANSACTION" {
             self.begin_transaction()?;
-            return Ok(QueryResult {
+            Ok(QueryResult {
                 columns: vec![],
                 rows: vec![],
                 message: "Transaction started".into(),
                 affected_rows: 0,
-            });
+            })
         } else if upper == "COMMIT" || upper == "END" {
             self.commit()?;
-            return Ok(QueryResult {
+            Ok(QueryResult {
                 columns: vec![],
                 rows: vec![],
                 message: "Transaction committed".into(),
                 affected_rows: 0,
-            });
+            })
         } else if upper == "ROLLBACK" {
             self.rollback()?;
-            return Ok(QueryResult {
+            Ok(QueryResult {
                 columns: vec![],
                 rows: vec![],
                 message: "Transaction rolled back".into(),
                 affected_rows: 0,
-            });
-        } else if upper.starts_with("SELECT ") {
-            self.exec_select(stmt)
-        } else if upper.starts_with("CREATE TABLE ") {
-            self.exec_create_table(stmt)
-        } else if upper.starts_with("ALTER TABLE ") {
-            self.exec_alter_table(stmt)
-        } else if upper.starts_with("DROP TABLE ") {
-            let rest = stmt[11..].trim();
-            let name = rest
-                .trim_start_matches("IF EXISTS ")
-                .trim_start_matches("if exists ")
-                .trim()
-                .trim_matches('"');
-            let removed = self.tables.remove(&name.to_ascii_lowercase()).is_some();
-            if removed {
-                Ok(QueryResult {
-                    columns: vec![],
-                    rows: vec![],
-                    message: format!("Dropped table '{name}'"),
-                    affected_rows: 0,
-                })
-            } else {
-                Err(VellumError::Database(format!("Table '{name}' not found")))
-            }
-        } else if upper.starts_with("CREATE INDEX ") {
-            self.exec_create_index(stmt)
-        } else if upper.starts_with("INSERT INTO ") {
-            self.exec_insert(stmt)
-        } else if upper.starts_with("DELETE FROM ") {
-            self.exec_delete(stmt)
-        } else if upper.starts_with("UPDATE ") {
-            self.exec_update(stmt)
+            })
+        } else if let Some(rest) = strip_leading_kw(stmt, "SELECT") {
+            self.exec_select(rest)
+        } else if let Some(rest) = strip_leading_kw(stmt, "CREATE TABLE") {
+            self.exec_create_table(rest)
+        } else if let Some(rest) = strip_leading_kw(stmt, "ALTER TABLE") {
+            self.exec_alter_table(rest)
+        } else if let Some(rest) = strip_leading_kw(stmt, "DROP TABLE") {
+            self.exec_drop_table(rest)
+        } else if let Some(rest) = strip_leading_kw(stmt, "CREATE INDEX") {
+            self.exec_create_index(rest)
+        } else if let Some(rest) = strip_leading_kw(stmt, "INSERT INTO") {
+            self.exec_insert(rest)
+        } else if let Some(rest) = strip_leading_kw(stmt, "DELETE FROM") {
+            self.exec_delete(rest)
+        } else if let Some(rest) = strip_leading_kw(stmt, "UPDATE") {
+            self.exec_update(rest)
         } else {
             Err(VellumError::Unsupported(format!(
                 "Unsupported SQL statement: {stmt}"
@@ -561,105 +713,251 @@ impl Database {
         }
     }
 
-    fn exec_alter_table(&mut self, stmt: &str) -> Result<QueryResult> {
-        let rest = stmt[12..].trim();
-        let (table_name, action) = split_clause(rest);
-        let tname = table_name.trim_matches('"');
-        let act_upper = action.to_ascii_uppercase();
-        if act_upper.starts_with("ADD COLUMN ") || act_upper.starts_with("ADD ") {
-            let spec = if act_upper.starts_with("ADD COLUMN ") {
-                action[11..].trim()
-            } else {
-                action[4..].trim()
-            };
-            let toks: Vec<&str> = spec.split_whitespace().collect();
-            let col_name = toks
-                .first()
-                .ok_or_else(|| VellumError::Database("Missing column name".into()))?
-                .trim_matches('"')
-                .to_string();
-            let col_type = toks
-                .get(1)
-                .map(|s| ColumnType::from_sql(s))
-                .unwrap_or(ColumnType::Text);
-            let table = self
-                .get_table_mut(tname)
-                .ok_or_else(|| VellumError::Database(format!("Table '{tname}' not found")))?;
-            table.columns.push(ColumnDef {
-                name: col_name.clone(),
-                col_type,
-                primary_key: false,
-                not_null: false,
-                unique: false,
-                default_value: None,
-                foreign_key: None,
-                validation_rule: None,
-            });
-            for row in &mut table.rows {
-                row.push(Value::Null);
+    fn exec_drop_table(&mut self, rest: &str) -> Result<QueryResult> {
+        let (if_exists, after) = match strip_leading_kw(rest, "IF EXISTS") {
+            Some(r) => (true, r),
+            None => (false, rest.trim()),
+        };
+        let name = unquote_ident(after);
+        let key = name.to_ascii_lowercase();
+        if !self.tables.contains_key(&key) {
+            if if_exists {
+                return Ok(QueryResult {
+                    columns: vec![],
+                    rows: vec![],
+                    message: format!("Table '{name}' does not exist"),
+                    affected_rows: 0,
+                });
             }
-            Ok(QueryResult {
-                columns: vec![],
-                rows: vec![],
-                message: format!("Added column '{col_name}' to '{tname}'"),
-                affected_rows: 0,
-            })
-        } else {
-            Err(VellumError::Unsupported(format!(
-                "Unsupported ALTER TABLE: {action}"
-            )))
+            return Err(VellumError::Database(format!("Table '{name}' not found")));
         }
+        // Reject dropping a table still referenced by another table's FK.
+        for (other_key, other_table) in &self.tables {
+            if other_key == &key {
+                continue;
+            }
+            for col in &other_table.columns {
+                if let Some(fk) = &col.foreign_key
+                    && fk.table.eq_ignore_ascii_case(&name)
+                {
+                    return Err(VellumError::Validation(format!(
+                        "Cannot drop table '{name}': referenced by {}.{}",
+                        other_table.name, col.name
+                    )));
+                }
+            }
+        }
+        self.tables.remove(&key);
+        self.relationships
+            .retain(|r| !r.from_table.eq_ignore_ascii_case(&name));
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            message: format!("Dropped table '{name}'"),
+            affected_rows: 0,
+        })
     }
 
-    fn exec_create_table(&mut self, stmt: &str) -> Result<QueryResult> {
-        let open = stmt
-            .find('(')
+    fn exec_alter_table(&mut self, rest: &str) -> Result<QueryResult> {
+        let (raw_tname, action) = split_clause(rest);
+        let tname = unquote_ident(raw_tname);
+        let spec = if let Some(s) = strip_leading_kw(action, "ADD COLUMN") {
+            s
+        } else if let Some(s) = strip_leading_kw(action, "ADD") {
+            s
+        } else {
+            return Err(VellumError::Unsupported(format!(
+                "Unsupported ALTER TABLE: {action}"
+            )));
+        };
+        let toks = split_sql_tokens(spec);
+        let col_name = toks
+            .first()
+            .ok_or_else(|| VellumError::Database("Missing column name".into()))
+            .map(|s| unquote_ident(s))?;
+        let col_type = toks
+            .get(1)
+            .map(|s| ColumnType::from_sql(s))
+            .unwrap_or(ColumnType::Text);
+        let constraint_toks = if toks.len() > 2 { &toks[2..] } else { &[] };
+        let not_null = has_word_seq(constraint_toks, &["NOT", "NULL"]);
+        let unique = has_word(constraint_toks, "UNIQUE");
+        let default_value = parse_default_token(constraint_toks);
+
+        let table = self
+            .get_table_mut(&tname)
+            .ok_or_else(|| VellumError::Database(format!("Table '{tname}' not found")))?;
+        if table
+            .columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&col_name))
+        {
+            return Err(VellumError::Database(format!(
+                "Duplicate column '{col_name}' in table '{tname}'"
+            )));
+        }
+        let backfill = default_value
+            .as_deref()
+            .map(|d| parse_sql_value(d, &col_type))
+            .unwrap_or(Value::Null);
+        if not_null && !table.rows.is_empty() && matches!(backfill, Value::Null) {
+            return Err(VellumError::Validation(format!(
+                "Cannot add NOT NULL column '{col_name}' to non-empty table '{tname}' without non-null DEFAULT"
+            )));
+        }
+        if unique && table.rows.len() > 1 {
+            return Err(VellumError::Validation(format!(
+                "Cannot add UNIQUE column '{col_name}' with identical backfilled values to table '{tname}'"
+            )));
+        }
+        table.columns.push(ColumnDef {
+            name: col_name.clone(),
+            col_type,
+            primary_key: false,
+            not_null,
+            unique,
+            default_value,
+            foreign_key: None,
+            validation_rule: None,
+        });
+        for row in &mut table.rows {
+            row.push(backfill.clone());
+        }
+        Ok(QueryResult {
+            columns: vec![],
+            rows: vec![],
+            message: format!("Added column '{col_name}' to '{tname}'"),
+            affected_rows: 0,
+        })
+    }
+
+    fn exec_create_table(&mut self, rest: &str) -> Result<QueryResult> {
+        let open = find_char_outside_quotes(rest, '(')
             .ok_or_else(|| VellumError::Database("Missing '(' in CREATE TABLE".into()))?;
-        let close = stmt
-            .rfind(')')
+        let close = rfind_char_outside_quotes(rest, ')')
             .ok_or_else(|| VellumError::Database("Missing ')' in CREATE TABLE".into()))?;
-        let name = stmt[13..open]
-            .trim()
-            .trim_start_matches("IF NOT EXISTS ")
-            .trim_start_matches("if not exists ")
-            .trim()
-            .trim_matches('"')
-            .to_string();
-        let body = &stmt[open + 1..close];
-        let mut columns = Vec::new();
-        for part in split_top_level_commas(body) {
-            let tokens: Vec<&str> = part.split_whitespace().collect();
+        if close <= open {
+            return Err(VellumError::Database(
+                "Mismatched parentheses in CREATE TABLE".into(),
+            ));
+        }
+        let header = rest[..open].trim();
+        let raw_name = strip_leading_kw(header, "IF NOT EXISTS").unwrap_or(header);
+        let name = unquote_ident(raw_name);
+        if name.is_empty() {
+            return Err(VellumError::Database(
+                "Missing table name in CREATE TABLE".into(),
+            ));
+        }
+
+        let body = &rest[open + 1..close];
+        let mut columns: Vec<ColumnDef> = Vec::new();
+        let mut table_pks: Vec<String> = Vec::new();
+        let mut table_uniques: Vec<String> = Vec::new();
+        let mut table_fks: Vec<(String, ForeignKey)> = Vec::new();
+
+        for part in split_top_level_outside_quotes(body, ',') {
+            let ptrim = part.trim();
+            if ptrim.is_empty() {
+                continue;
+            }
+            let effective = if let Some(after_c) = strip_leading_kw(ptrim, "CONSTRAINT") {
+                let (_, after_name) = split_clause(after_c);
+                after_name
+            } else {
+                ptrim
+            };
+
+            if let Some(pk_rest) = strip_leading_kw(effective, "PRIMARY KEY") {
+                if let Some(cols) = parse_paren_list(pk_rest)? {
+                    table_pks.extend(cols);
+                }
+                continue;
+            }
+            if let Some(uq_rest) = strip_leading_kw(effective, "UNIQUE") {
+                if let Some(cols) = parse_paren_list(uq_rest)? {
+                    table_uniques.extend(cols);
+                }
+                continue;
+            }
+            if let Some(fk_rest) = strip_leading_kw(effective, "FOREIGN KEY") {
+                let (cols_opt, ref_part) = match find_char_outside_quotes(fk_rest, ')') {
+                    Some(c) => (parse_paren_list(&fk_rest[..=c])?, fk_rest[c + 1..].trim()),
+                    None => (None, fk_rest),
+                };
+                if let (Some(cols), Some(fk)) = (cols_opt, parse_references(ref_part)?)
+                    && let Some(col_name) = cols.into_iter().next()
+                {
+                    table_fks.push((col_name, fk));
+                }
+                continue;
+            }
+            if starts_with_word_ci(effective, "CHECK") {
+                continue;
+            }
+
+            let tokens = split_sql_tokens(ptrim);
             if tokens.is_empty() {
                 continue;
             }
-            let first_up = tokens[0].to_ascii_uppercase();
-            if matches!(
-                first_up.as_str(),
-                "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE"
-            ) {
-                continue;
+            let col_name = unquote_ident(&tokens[0]);
+            if columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&col_name))
+            {
+                return Err(VellumError::Database(format!(
+                    "Duplicate column '{col_name}' in CREATE TABLE '{name}'"
+                )));
             }
-            let col_name = tokens[0].trim_matches('"').to_string();
             let col_type = tokens
                 .get(1)
                 .map(|t| ColumnType::from_sql(t))
                 .unwrap_or(ColumnType::Text);
-            let p_upper = part.to_ascii_uppercase();
-            let primary_key = p_upper.contains("PRIMARY KEY");
-            let not_null = p_upper.contains("NOT NULL") || primary_key;
-            let unique = p_upper.contains("UNIQUE") || primary_key;
-            let foreign_key = parse_references(&part);
+            let ctoks = if tokens.len() > 2 { &tokens[2..] } else { &[] };
+            let primary_key = has_word_seq(ctoks, &["PRIMARY", "KEY"]);
+            let not_null = has_word_seq(ctoks, &["NOT", "NULL"]) || primary_key;
+            let unique = has_word(ctoks, "UNIQUE") || primary_key;
+            let default_value = parse_default_token(ctoks);
+            let foreign_key = parse_references(ptrim)?;
             columns.push(ColumnDef {
                 name: col_name,
                 col_type,
                 primary_key,
                 not_null,
                 unique,
-                default_value: None,
+                default_value,
                 foreign_key,
                 validation_rule: None,
             });
         }
+
+        for pk_col in table_pks {
+            if let Some(col) = columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&pk_col))
+            {
+                col.primary_key = true;
+                col.not_null = true;
+                col.unique = true;
+            }
+        }
+        for uq_col in table_uniques {
+            if let Some(col) = columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&uq_col))
+            {
+                col.unique = true;
+            }
+        }
+        for (fk_col, fk) in table_fks {
+            if let Some(col) = columns
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&fk_col))
+            {
+                col.foreign_key = Some(fk);
+            }
+        }
+
         self.create_table(Table {
             name: name.clone(),
             columns,
@@ -674,22 +972,23 @@ impl Database {
         })
     }
 
-    fn exec_create_index(&mut self, stmt: &str) -> Result<QueryResult> {
-        let on_pos = stmt
-            .to_ascii_uppercase()
-            .find(" ON ")
+    fn exec_create_index(&mut self, rest: &str) -> Result<QueryResult> {
+        let (_, on_end) = find_keyword_span_ci_outside_quotes(rest, "ON")
             .ok_or_else(|| VellumError::Database("Missing ON in CREATE INDEX".into()))?;
-        let rest = stmt[on_pos + 4..].trim();
-        let open = rest
-            .find('(')
+        let after_on = rest[on_end..].trim();
+        let open = find_char_outside_quotes(after_on, '(')
             .ok_or_else(|| VellumError::Database("Missing '(' in CREATE INDEX".into()))?;
-        let close = rest
-            .rfind(')')
+        let close = rfind_char_outside_quotes(after_on, ')')
             .ok_or_else(|| VellumError::Database("Missing ')' in CREATE INDEX".into()))?;
-        let table_name = rest[..open].trim().trim_matches('"');
-        let col_name = rest[open + 1..close].trim().trim_matches('"').to_string();
+        if close <= open {
+            return Err(VellumError::Database(
+                "Mismatched parentheses in CREATE INDEX".into(),
+            ));
+        }
+        let table_name = unquote_ident(&after_on[..open]);
+        let col_name = unquote_ident(&after_on[open + 1..close]);
         let table = self
-            .get_table_mut(table_name)
+            .get_table_mut(&table_name)
             .ok_or_else(|| VellumError::Database(format!("Table '{table_name}' not found")))?;
         if !table.indexes.contains(&col_name) {
             table.indexes.push(col_name.clone());
@@ -702,43 +1001,69 @@ impl Database {
         })
     }
 
-    fn exec_insert(&mut self, stmt: &str) -> Result<QueryResult> {
-        let upper = stmt.to_ascii_uppercase();
-        let val_pos = upper
-            .find("VALUES")
+    fn exec_insert(&mut self, rest: &str) -> Result<QueryResult> {
+        let (val_start, val_end) = find_keyword_span_ci_outside_quotes(rest, "VALUES")
             .ok_or_else(|| VellumError::Database("Missing VALUES in INSERT".into()))?;
-        let before = stmt[12..val_pos].trim();
-        let (table_name, explicit_cols) = if let Some(p) = before.find('(') {
-            let close = before.rfind(')').unwrap_or(before.len());
-            let cols: Vec<String> = split_top_level_commas(&before[p + 1..close])
+        let before = rest[..val_start].trim();
+        let (table_name, explicit_cols) = if let Some(p) = find_char_outside_quotes(before, '(') {
+            let close = rfind_char_outside_quotes(before, ')')
+                .ok_or_else(|| VellumError::Database("Missing ')' in INSERT column list".into()))?;
+            if close <= p {
+                return Err(VellumError::Database(
+                    "Mismatched parentheses in INSERT column list".into(),
+                ));
+            }
+            let cols: Vec<String> = split_top_level_outside_quotes(&before[p + 1..close], ',')
                 .into_iter()
-                .map(|c| c.trim().trim_matches('"').to_string())
+                .map(|c| unquote_ident(&c))
                 .collect();
-            (before[..p].trim().trim_matches('"'), Some(cols))
+            (unquote_ident(&before[..p]), Some(cols))
         } else {
-            (before.trim_matches('"'), None)
+            (unquote_ident(before), None)
         };
-        let after = stmt[val_pos + 6..].trim();
-        let open = after
-            .find('(')
+        let after = rest[val_end..].trim();
+        let open = find_char_outside_quotes(after, '(')
             .ok_or_else(|| VellumError::Database("Missing '(' after VALUES".into()))?;
-        let close = after
-            .rfind(')')
+        let close = rfind_char_outside_quotes(after, ')')
             .ok_or_else(|| VellumError::Database("Missing ')' after VALUES".into()))?;
-        let raw_vals = split_top_level_commas(&after[open + 1..close]);
+        if close <= open {
+            return Err(VellumError::Database(
+                "Mismatched parentheses in INSERT VALUES".into(),
+            ));
+        }
+        let raw_vals = split_top_level_outside_quotes(&after[open + 1..close], ',');
 
-        let table = self
-            .get_table(table_name)
+        let schema = self
+            .get_table(&table_name)
             .ok_or_else(|| VellumError::Database(format!("Table '{table_name}' not found")))?
+            .columns
             .clone();
+        let table_ref = self
+            .get_table(&table_name)
+            .ok_or_else(|| VellumError::Database(format!("Table '{table_name}' not found")))?;
 
         let row = if let Some(cols) = explicit_cols {
-            let mut full = vec![Value::Null; table.columns.len()];
+            if cols.len() != raw_vals.len() {
+                return Err(VellumError::Database(format!(
+                    "INSERT column count ({}) does not match value count ({})",
+                    cols.len(),
+                    raw_vals.len()
+                )));
+            }
+            let mut full: Vec<Value> = schema
+                .iter()
+                .map(|c| {
+                    c.default_value
+                        .as_deref()
+                        .map(|d| parse_sql_value(d, &c.col_type))
+                        .unwrap_or(Value::Null)
+                })
+                .collect();
             for (cname, raw) in cols.iter().zip(raw_vals.iter()) {
-                let ci = table
+                let ci = table_ref
                     .column_index(cname)
                     .ok_or_else(|| VellumError::Database(format!("Unknown column '{cname}'")))?;
-                full[ci] = parse_sql_value(raw, &table.columns[ci].col_type);
+                full[ci] = parse_sql_value(raw, &schema[ci].col_type);
             }
             full
         } else {
@@ -746,8 +1071,7 @@ impl Database {
                 .iter()
                 .enumerate()
                 .map(|(i, raw)| {
-                    let ct = table
-                        .columns
+                    let ct = schema
                         .get(i)
                         .map(|c| &c.col_type)
                         .unwrap_or(&ColumnType::Text);
@@ -755,7 +1079,7 @@ impl Database {
                 })
                 .collect()
         };
-        self.insert_row(table_name, row)?;
+        self.insert_row(&table_name, row)?;
         Ok(QueryResult {
             columns: vec![],
             rows: vec![],
@@ -764,90 +1088,69 @@ impl Database {
         })
     }
 
-    fn exec_select(&self, stmt: &str) -> Result<QueryResult> {
-        let upper = stmt.to_ascii_uppercase();
-        let from_pos = upper
-            .find(" FROM ")
+    fn exec_select(&self, stmt_after_select: &str) -> Result<QueryResult> {
+        let (from_start, from_end) = find_keyword_span_ci_outside_quotes(stmt_after_select, "FROM")
             .ok_or_else(|| VellumError::Database("Missing FROM in SELECT".into()))?;
-        let mut select_part = stmt[7..from_pos].trim();
-        let distinct = if select_part.to_ascii_uppercase().starts_with("DISTINCT ") {
-            select_part = select_part[9..].trim();
-            true
-        } else {
-            false
+        let raw_select = stmt_after_select[..from_start].trim();
+        let (distinct, select_part) = match strip_leading_kw(raw_select, "DISTINCT") {
+            Some(s) => (true, s),
+            None => (false, raw_select),
         };
-        let after_from = stmt[from_pos + 6..].trim();
-        let (base_name, mut remainder) = split_clause(after_from);
+        let after_from = stmt_after_select[from_end..].trim();
+        let (raw_base_name, mut remainder) = split_clause(after_from);
+        let base_name = unquote_ident(raw_base_name);
         let base_table = self
-            .get_table(base_name.trim_matches('"'))
+            .get_table(&base_name)
             .ok_or_else(|| VellumError::Database(format!("Table '{base_name}' not found")))?;
 
-        // Build virtual table supporting optional INNER JOIN / LEFT JOIN
-        let mut working = Table {
-            name: base_table.name.clone(),
-            columns: base_table
-                .columns
-                .iter()
-                .map(|c| {
-                    let mut cc = c.clone();
-                    cc.name = c.name.clone();
-                    cc
-                })
-                .collect(),
-            rows: base_table.rows.clone(),
-            indexes: Vec::new(),
-        };
-        // Track qualified aliases ("table.col" -> index)
         let mut qual_map: Vec<String> = base_table
             .columns
             .iter()
             .map(|c| format!("{}.{}", base_table.name, c.name).to_ascii_lowercase())
             .collect();
+        let mut owned_working: Option<Table> = None;
 
+        // Optional INNER JOIN / LEFT [OUTER] JOIN (hash equi-join).
         loop {
-            let rem_up = remainder.to_ascii_uppercase();
-            let (is_left, join_len) = if rem_up.starts_with("LEFT JOIN ") {
-                (true, 10)
-            } else if rem_up.starts_with("LEFT OUTER JOIN ") {
-                (true, 16)
-            } else if rem_up.starts_with("INNER JOIN ") {
-                (false, 11)
-            } else if rem_up.starts_with("JOIN ") {
-                (false, 5)
-            } else {
-                break;
-            };
-            let after_join = remainder[join_len..].trim();
-            let (join_tbl_name, rest_after_tbl) = split_clause(after_join);
-            let jt = self
-                .get_table(join_tbl_name.trim_matches('"'))
-                .ok_or_else(|| {
-                    VellumError::Database(format!("JOIN table '{join_tbl_name}' not found"))
-                })?;
-            let rest_up = rest_after_tbl.to_ascii_uppercase();
-            if !rest_up.starts_with("ON ") {
-                return Err(VellumError::Database("JOIN requires ON clause".into()));
-            }
-            let cond_start = 3;
-            let cond_end = [
-                " WHERE ",
-                " GROUP BY ",
-                " ORDER BY ",
-                " LIMIT ",
-                " INNER JOIN ",
-                " LEFT JOIN ",
-                " JOIN ",
-            ]
-            .iter()
-            .filter_map(|kw| rest_up[cond_start..].find(kw).map(|p| cond_start + p))
-            .min()
-            .unwrap_or(rest_after_tbl.len());
-            let on_cond = rest_after_tbl[cond_start..cond_end].trim();
-            let (lhs_col, rhs_col) = on_cond
-                .split_once('=')
+            let (is_left, after_join) =
+                if let Some(r) = strip_leading_kw(remainder, "LEFT OUTER JOIN") {
+                    (true, r)
+                } else if let Some(r) = strip_leading_kw(remainder, "LEFT JOIN") {
+                    (true, r)
+                } else if let Some(r) = strip_leading_kw(remainder, "INNER JOIN") {
+                    (false, r)
+                } else if let Some(r) = strip_leading_kw(remainder, "JOIN") {
+                    (false, r)
+                } else {
+                    break;
+                };
+            let (raw_jt_name, rest_after_tbl) = split_clause(after_join);
+            let join_tbl_name = unquote_ident(raw_jt_name);
+            let jt = self.get_table(&join_tbl_name).ok_or_else(|| {
+                VellumError::Database(format!("JOIN table '{join_tbl_name}' not found"))
+            })?;
+            let after_on = strip_leading_kw(rest_after_tbl, "ON")
+                .ok_or_else(|| VellumError::Database("JOIN requires ON clause".into()))?;
+            let cond_end = earliest_kw_pos(
+                after_on,
+                &[
+                    "WHERE",
+                    "GROUP BY",
+                    "HAVING",
+                    "ORDER BY",
+                    "LIMIT",
+                    "INNER JOIN",
+                    "LEFT OUTER JOIN",
+                    "LEFT JOIN",
+                    "JOIN",
+                ],
+            )
+            .unwrap_or(after_on.len());
+            let on_cond = after_on[..cond_end].trim();
+            let eq_pos = find_op_outside_quotes(on_cond, "=")
                 .ok_or_else(|| VellumError::Database("JOIN ON must use '='".into()))?;
-            let lhs_clean = lhs_col.trim().to_ascii_lowercase();
-            let rhs_clean = rhs_col.trim().to_ascii_lowercase();
+            let lhs_clean = on_cond[..eq_pos].trim().to_ascii_lowercase();
+            let rhs_clean = on_cond[eq_pos + 1..].trim().to_ascii_lowercase();
 
             let mut jt_qual: Vec<String> = jt
                 .columns
@@ -855,14 +1158,14 @@ impl Database {
                 .map(|c| format!("{}.{}", jt.name, c.name).to_ascii_lowercase())
                 .collect();
 
-            // Resolve join column indices on left & right
+            let left_ref = owned_working.as_ref().unwrap_or(base_table);
             let (li, ri) = if let (Some(l), Some(r)) = (
-                find_col_idx(&working, &qual_map, &lhs_clean),
+                find_col_idx(left_ref, &qual_map, &lhs_clean),
                 find_col_idx(jt, &jt_qual, &rhs_clean),
             ) {
                 (l, r)
             } else if let (Some(l), Some(r)) = (
-                find_col_idx(&working, &qual_map, &rhs_clean),
+                find_col_idx(left_ref, &qual_map, &rhs_clean),
                 find_col_idx(jt, &jt_qual, &lhs_clean),
             ) {
                 (l, r)
@@ -872,87 +1175,167 @@ impl Database {
                 )));
             };
 
+            let force_real = matches!(
+                (
+                    left_ref.columns.get(li).map(|c| &c.col_type),
+                    jt.columns.get(ri).map(|c| &c.col_type)
+                ),
+                (Some(ColumnType::Real), Some(ColumnType::Integer))
+                    | (Some(ColumnType::Integer), Some(ColumnType::Real))
+            );
+            // Build hash index on right table; NULL keys never match.
+            let mut right_index: HashMap<JoinKey, Vec<usize>> = HashMap::new();
+            for (ridx, rrow) in jt.rows.iter().enumerate() {
+                if let Some(rval) = rrow.get(ri)
+                    && let Some(key) = to_join_key(rval, force_real)
+                {
+                    right_index.entry(key).or_default().push(ridx);
+                }
+            }
+
             let mut joined_rows = Vec::new();
-            for lrow in &working.rows {
+            for lrow in &left_ref.rows {
                 let mut matched = false;
-                for rrow in &jt.rows {
-                    if lrow[li].cmp_order(&rrow[ri]) == std::cmp::Ordering::Equal {
-                        let mut combined = lrow.clone();
-                        combined.extend(rrow.clone());
+                if let Some(lval) = lrow.get(li)
+                    && let Some(key) = to_join_key(lval, force_real)
+                    && let Some(matches) = right_index.get(&key)
+                {
+                    for &ridx in matches {
+                        let rrow = &jt.rows[ridx];
+                        let mut combined = Vec::with_capacity(lrow.len() + jt.columns.len());
+                        combined.extend(lrow.iter().cloned());
+                        for ci in 0..jt.columns.len() {
+                            combined.push(rrow.get(ci).cloned().unwrap_or(Value::Null));
+                        }
                         joined_rows.push(combined);
                         matched = true;
                     }
                 }
                 if is_left && !matched {
-                    let mut combined = lrow.clone();
-                    combined.extend(vec![Value::Null; jt.columns.len()]);
+                    let mut combined = Vec::with_capacity(lrow.len() + jt.columns.len());
+                    combined.extend(lrow.iter().cloned());
+                    combined.resize(lrow.len() + jt.columns.len(), Value::Null);
                     joined_rows.push(combined);
                 }
             }
+
+            let mut new_cols = left_ref.columns.clone();
             for c in &jt.columns {
                 let mut cc = c.clone();
-                if working
-                    .columns
+                if new_cols
                     .iter()
                     .any(|existing| existing.name.eq_ignore_ascii_case(&cc.name))
                 {
                     cc.name = format!("{}.{}", jt.name, c.name);
                 }
-                working.columns.push(cc);
+                new_cols.push(cc);
             }
             qual_map.append(&mut jt_qual);
-            working.rows = joined_rows;
-            remainder = rest_after_tbl[cond_end..].trim();
+            owned_working = Some(Table {
+                name: left_ref.name.clone(),
+                columns: new_cols,
+                rows: joined_rows,
+                indexes: Vec::new(),
+            });
+            remainder = after_on[cond_end..].trim();
         }
 
-        let rem_upper = remainder.to_ascii_uppercase();
-        let mut filtered: Vec<&Vec<Value>> = working.rows.iter().collect();
+        let working = owned_working.as_ref().unwrap_or(base_table);
 
-        // WHERE clause
-        if let Some(where_idx) = rem_upper.find("WHERE ") {
-            let cond_start = where_idx + 6;
-            let cond_end = [" GROUP BY ", " ORDER BY ", " LIMIT ", " HAVING "]
-                .iter()
-                .filter_map(|kw| rem_upper[cond_start..].find(kw).map(|p| cond_start + p))
+        // Extract top-level clauses cleanly outside quotes.
+        let where_span = find_keyword_span_ci_outside_quotes(remainder, "WHERE");
+        let gb_span = find_keyword_span_ci_outside_quotes(remainder, "GROUP BY");
+        let having_span = find_keyword_span_ci_outside_quotes(remainder, "HAVING");
+        let ob_span = find_keyword_span_ci_outside_quotes(remainder, "ORDER BY");
+        let lim_span = find_keyword_span_ci_outside_quotes(remainder, "LIMIT");
+
+        let clause_end = |after_pos: usize| -> usize {
+            [where_span, gb_span, having_span, ob_span, lim_span]
+                .into_iter()
+                .flatten()
+                .map(|(s, _)| s)
+                .filter(|&s| s >= after_pos)
                 .min()
-                .unwrap_or(remainder.len());
-            let cond = remainder[cond_start..cond_end].trim();
-            filtered.retain(|r| eval_where(&working, &qual_map, r, cond));
+                .unwrap_or(remainder.len())
+        };
+
+        let mut filtered: Vec<&Vec<Value>> = Vec::with_capacity(working.rows.len());
+        if let Some((_, ws)) = where_span {
+            let cond = remainder[ws..clause_end(ws)].trim();
+            for r in &working.rows {
+                if eval_where(working, &qual_map, r, cond)? {
+                    filtered.push(r);
+                }
+            }
+        } else {
+            filtered.extend(working.rows.iter());
         }
 
-        // GROUP BY (+ optional HAVING)
-        if let Some(gb_idx) = rem_upper.find("GROUP BY ") {
-            let gb_start = gb_idx + 9;
-            let gb_end = [" HAVING ", " ORDER BY ", " LIMIT "]
-                .iter()
-                .filter_map(|kw| rem_upper[gb_start..].find(kw).map(|p| gb_start + p))
-                .min()
-                .unwrap_or(remainder.len());
-            let gb_col_raw = remainder[gb_start..gb_end].trim().to_ascii_lowercase();
-            let gb_ci = find_col_idx(&working, &qual_map, &gb_col_raw).ok_or_else(|| {
+        // GROUP BY (+ optional HAVING, ORDER BY, LIMIT)
+        if let Some((_, gs)) = gb_span {
+            let gb_col_raw = remainder[gs..clause_end(gs)].trim().to_ascii_lowercase();
+            let gb_ci = find_col_idx(working, &qual_map, &gb_col_raw).ok_or_else(|| {
                 VellumError::Database(format!("GROUP BY column '{gb_col_raw}' not found"))
             })?;
+            let having_cond = having_span.map(|(_, hs)| remainder[hs..clause_end(hs)].trim());
 
-            let mut groups: BTreeMap<String, Vec<&Vec<Value>>> = BTreeMap::new();
+            let mut groups: BTreeMap<GroupKey, (Value, Vec<&Vec<Value>>)> = BTreeMap::new();
             for row in filtered {
-                groups.entry(row[gb_ci].as_display()).or_default().push(row);
+                let gv = row.get(gb_ci).cloned().unwrap_or(Value::Null);
+                let gkey = GroupKey::from_value(&gv);
+                groups
+                    .entry(gkey)
+                    .or_insert_with(|| (gv, Vec::new()))
+                    .1
+                    .push(row);
             }
 
-            let sel_items = split_top_level_commas(select_part);
+            let sel_items = split_top_level_outside_quotes(select_part, ',');
             let out_cols: Vec<String> = sel_items.iter().map(|s| s.trim().to_string()).collect();
             let mut out_rows = Vec::new();
-            for (gkey, grows) in groups {
+            for (_, (gval, grows)) in groups {
+                if let Some(hc) = having_cond
+                    && !eval_having(working, &qual_map, &grows, &gval, hc)?
+                {
+                    continue;
+                }
                 let mut row_out = Vec::with_capacity(sel_items.len());
                 for item in &sel_items {
                     let trimmed = item.trim();
                     if is_aggregate_expr(trimmed) {
-                        row_out.push(eval_aggregate(&working, &qual_map, &grows, trimmed)?);
+                        row_out.push(eval_aggregate(working, &qual_map, &grows, trimmed)?);
                     } else {
-                        row_out.push(Value::Text(gkey.clone()));
+                        row_out.push(gval.clone());
                     }
                 }
                 out_rows.push(row_out);
             }
+
+            if let Some((_, os)) = ob_span {
+                let ob_spec = remainder[os..clause_end(os)].trim();
+                let parts: Vec<&str> = ob_spec.split_whitespace().collect();
+                if let Some(col_name) = parts.first() {
+                    let desc = parts.get(1).is_some_and(|d| d.eq_ignore_ascii_case("DESC"));
+                    if let Some(oi) = out_cols
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(col_name))
+                    {
+                        out_rows.sort_by(|a, b| {
+                            let av = a.get(oi).unwrap_or(&Value::Null);
+                            let bv = b.get(oi).unwrap_or(&Value::Null);
+                            let ord = av.cmp_order(bv);
+                            if desc { ord.reverse() } else { ord }
+                        });
+                    }
+                }
+            }
+
+            if let Some((_, ls)) = lim_span
+                && let Ok(lim) = remainder[ls..clause_end(ls)].trim().parse::<usize>()
+            {
+                out_rows.truncate(lim);
+            }
+
             let n = out_rows.len();
             return Ok(QueryResult {
                 columns: out_cols,
@@ -963,8 +1346,10 @@ impl Database {
         }
 
         // Single-row aggregate query without GROUP BY
-        if is_aggregate_expr(select_part) && !select_part.contains(',') {
-            let val = eval_aggregate(&working, &qual_map, &filtered, select_part)?;
+        if is_aggregate_expr(select_part)
+            && split_top_level_outside_quotes(select_part, ',').len() == 1
+        {
+            let val = eval_aggregate(working, &qual_map, &filtered, select_part)?;
             return Ok(QueryResult {
                 columns: vec![select_part.to_string()],
                 rows: vec![vec![val]],
@@ -974,20 +1359,16 @@ impl Database {
         }
 
         // ORDER BY
-        if let Some(ob_idx) = rem_upper.find("ORDER BY ") {
-            let ob_start = ob_idx + 9;
-            let ob_end = rem_upper[ob_start..]
-                .find(" LIMIT ")
-                .map(|p| ob_start + p)
-                .unwrap_or(remainder.len());
-            let ob_spec = remainder[ob_start..ob_end].trim();
+        if let Some((_, os)) = ob_span {
+            let ob_spec = remainder[os..clause_end(os)].trim();
             let parts: Vec<&str> = ob_spec.split_whitespace().collect();
             if let Some(col_name) = parts.first() {
                 let desc = parts.get(1).is_some_and(|d| d.eq_ignore_ascii_case("DESC"));
-                if let Some(ci) = find_col_idx(&working, &qual_map, &col_name.to_ascii_lowercase())
-                {
+                if let Some(ci) = find_col_idx(working, &qual_map, &col_name.to_ascii_lowercase()) {
                     filtered.sort_by(|a, b| {
-                        let ord = a[ci].cmp_order(&b[ci]);
+                        let av = a.get(ci).unwrap_or(&Value::Null);
+                        let bv = b.get(ci).unwrap_or(&Value::Null);
+                        let ord = av.cmp_order(bv);
                         if desc { ord.reverse() } else { ord }
                     });
                 }
@@ -1003,11 +1384,11 @@ impl Database {
         } else {
             let mut names = Vec::new();
             let mut idxs = Vec::new();
-            for raw in split_top_level_commas(select_part) {
-                let cname = raw.trim().trim_matches('"');
-                let ci = find_col_idx(&working, &qual_map, &cname.to_ascii_lowercase())
+            for raw in split_top_level_outside_quotes(select_part, ',') {
+                let cname = unquote_ident(&raw);
+                let ci = find_col_idx(working, &qual_map, &cname.to_ascii_lowercase())
                     .ok_or_else(|| VellumError::Database(format!("Column '{cname}' not found")))?;
-                names.push(cname.to_string());
+                names.push(cname);
                 idxs.push(ci);
             }
             (names, idxs)
@@ -1024,21 +1405,14 @@ impl Database {
             .collect();
 
         if distinct {
-            let mut seen = HashSet::new();
-            out_rows.retain(|r| {
-                seen.insert(
-                    r.iter()
-                        .map(|v| v.as_display())
-                        .collect::<Vec<_>>()
-                        .join("\x1f"),
-                )
-            });
+            let mut seen: HashSet<Vec<GroupKey>> = HashSet::new();
+            out_rows.retain(|r| seen.insert(r.iter().map(GroupKey::from_value).collect()));
         }
 
-        if let Some(lim_idx) = rem_upper.find("LIMIT ") {
-            if let Ok(lim) = remainder[lim_idx + 6..].trim().parse::<usize>() {
-                out_rows.truncate(lim);
-            }
+        if let Some((_, ls)) = lim_span
+            && let Ok(lim) = remainder[ls..clause_end(ls)].trim().parse::<usize>()
+        {
+            out_rows.truncate(lim);
         }
 
         let n = out_rows.len();
@@ -1050,29 +1424,101 @@ impl Database {
         })
     }
 
-    fn exec_delete(&mut self, stmt: &str) -> Result<QueryResult> {
-        let after = stmt[12..].trim();
-        let (table_name, rem) = split_clause(after);
-        let table_name = table_name.trim_matches('"');
-        let table = self
-            .get_table_mut(table_name)
-            .ok_or_else(|| VellumError::Database(format!("Table '{table_name}' not found")))?;
-        let before = table.rows.len();
-        if let Some(w) = rem.to_ascii_uppercase().find("WHERE ") {
-            let cond = rem[w + 6..].trim();
-            let schema_clone = table.clone();
-            let qmap: Vec<String> = schema_clone
+    fn exec_delete(&mut self, rest: &str) -> Result<QueryResult> {
+        let (raw_tname, rem) = split_clause(rest);
+        let table_name = unquote_ident(raw_tname);
+        let key = table_name.to_ascii_lowercase();
+        let where_cond =
+            find_keyword_span_ci_outside_quotes(rem, "WHERE").map(|(_, ws)| rem[ws..].trim());
+
+        let (schema_cols, schema_name, delete_indices) = {
+            let table = self
+                .tables
+                .get(&key)
+                .ok_or_else(|| VellumError::Database(format!("Table '{table_name}' not found")))?;
+            let qmap: Vec<String> = table
                 .columns
                 .iter()
-                .map(|c| format!("{}.{}", schema_clone.name, c.name).to_ascii_lowercase())
+                .map(|c| format!("{}.{}", table.name, c.name).to_ascii_lowercase())
                 .collect();
-            table
-                .rows
-                .retain(|r| !eval_where(&schema_clone, &qmap, r, cond));
-        } else {
-            table.rows.clear();
+            let mut del = HashSet::new();
+            for (ri, row) in table.rows.iter().enumerate() {
+                let matched = match where_cond {
+                    Some(c) => eval_where(table, &qmap, row, c)?,
+                    None => true,
+                };
+                if matched {
+                    del.insert(ri);
+                }
+            }
+            (table.columns.clone(), table.name.clone(), del)
+        };
+
+        if delete_indices.is_empty() {
+            return Ok(QueryResult {
+                columns: vec![],
+                rows: vec![],
+                message: "Deleted 0 row(s)".into(),
+                affected_rows: 0,
+            });
         }
-        let deleted = before - table.rows.len();
+
+        // Enforce FK restrict against referencing tables (including self-references).
+        let parent_rows = &self.tables[&key].rows;
+        for (child_key, child_table) in &self.tables {
+            let is_self = child_key == &key;
+            for (cci, col) in child_table.columns.iter().enumerate() {
+                let Some(fk) = &col.foreign_key else {
+                    continue;
+                };
+                if !fk.table.eq_ignore_ascii_case(&schema_name) {
+                    continue;
+                }
+                let Some(parent_ci) = schema_cols
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(&fk.column))
+                else {
+                    continue;
+                };
+                let deleted_keys: Vec<&Value> = delete_indices
+                    .iter()
+                    .filter_map(|&ri| parent_rows.get(ri).and_then(|r| r.get(parent_ci)))
+                    .filter(|v| !matches!(v, Value::Null))
+                    .collect();
+                if deleted_keys.is_empty() {
+                    continue;
+                }
+                for (cri, crow) in child_table.rows.iter().enumerate() {
+                    if is_self && delete_indices.contains(&cri) {
+                        continue;
+                    }
+                    let Some(cval) = crow.get(cci) else {
+                        continue;
+                    };
+                    if matches!(cval, Value::Null) {
+                        continue;
+                    }
+                    if deleted_keys.iter().any(|dk| *dk == cval) {
+                        return Err(VellumError::Validation(format!(
+                            "Cannot delete from '{schema_name}': value '{}' is referenced by {}.{}",
+                            cval.as_display(),
+                            child_table.name,
+                            col.name
+                        )));
+                    }
+                }
+            }
+        }
+
+        let deleted = delete_indices.len();
+        if let Some(table_mut) = self.tables.get_mut(&key) {
+            let mut idx = 0usize;
+            table_mut.rows.retain(|_| {
+                let keep = !delete_indices.contains(&idx);
+                idx += 1;
+                keep
+            });
+        }
         Ok(QueryResult {
             columns: vec![],
             rows: vec![],
@@ -1081,53 +1527,125 @@ impl Database {
         })
     }
 
-    fn exec_update(&mut self, stmt: &str) -> Result<QueryResult> {
-        let upper = stmt.to_ascii_uppercase();
-        let set_pos = upper
-            .find(" SET ")
+    fn exec_update(&mut self, rest: &str) -> Result<QueryResult> {
+        let (set_start, set_end) = find_keyword_span_ci_outside_quotes(rest, "SET")
             .ok_or_else(|| VellumError::Database("Missing SET in UPDATE".into()))?;
-        let table_name = stmt[7..set_pos].trim().trim_matches('"');
-        let after_set = &stmt[set_pos + 5..];
+        let table_name = unquote_ident(&rest[..set_start]);
+        let key = table_name.to_ascii_lowercase();
+        let after_set = &rest[set_end..];
         let (assignments, where_cond) =
-            if let Some(w) = after_set.to_ascii_uppercase().find(" WHERE ") {
-                (&after_set[..w], Some(after_set[w + 7..].trim()))
-            } else {
-                (after_set, None)
+            match find_keyword_span_ci_outside_quotes(after_set, "WHERE") {
+                Some((ws, we)) => (&after_set[..ws], Some(after_set[we..].trim())),
+                None => (after_set, None),
             };
 
         let table = self
-            .get_table_mut(table_name)
+            .tables
+            .get(&key)
             .ok_or_else(|| VellumError::Database(format!("Table '{table_name}' not found")))?;
-        let schema_clone = table.clone();
-        let qmap: Vec<String> = schema_clone
+        let qmap: Vec<String> = table
             .columns
             .iter()
-            .map(|c| format!("{}.{}", schema_clone.name, c.name).to_ascii_lowercase())
+            .map(|c| format!("{}.{}", table.name, c.name).to_ascii_lowercase())
             .collect();
+
         let mut updates = Vec::new();
-        for assign in split_top_level_commas(assignments) {
-            if let Some(eq) = assign.find('=') {
-                let col = assign[..eq].trim().trim_matches('"');
-                let raw_val = &assign[eq + 1..];
-                if let Some(ci) = schema_clone.column_index(col) {
-                    updates.push((
-                        ci,
-                        parse_sql_value(raw_val, &schema_clone.columns[ci].col_type),
-                    ));
+        for assign in split_top_level_outside_quotes(assignments, ',') {
+            let trimmed = assign.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let eq = find_op_outside_quotes(trimmed, "=").ok_or_else(|| {
+                VellumError::Database(format!("Invalid SET assignment: '{trimmed}'"))
+            })?;
+            let col = unquote_ident(&trimmed[..eq]);
+            let raw_val = &trimmed[eq + 1..];
+            let ci = table
+                .column_index(&col)
+                .ok_or_else(|| VellumError::Database(format!("Unknown column '{col}'")))?;
+            updates.push((ci, parse_sql_value(raw_val, &table.columns[ci].col_type)));
+        }
+
+        let mut candidate_rows = table.rows.clone();
+        let mut modified_indices = Vec::new();
+        for (ri, row) in candidate_rows.iter_mut().enumerate() {
+            let matches = match where_cond {
+                Some(c) => eval_where(table, &qmap, row, c)?,
+                None => true,
+            };
+            if matches {
+                for (ci, v) in &updates {
+                    if row.len() <= *ci {
+                        row.resize(*ci + 1, Value::Null);
+                    }
+                    row[*ci] = v.clone();
+                }
+                modified_indices.push(ri);
+            }
+        }
+
+        // Validate constraints atomically across all modified rows before committing.
+        for &ri in &modified_indices {
+            let row = &candidate_rows[ri];
+            for (ci, col) in table.columns.iter().enumerate() {
+                let val = row.get(ci).unwrap_or(&Value::Null);
+                if col.not_null && matches!(val, Value::Null) {
+                    return Err(VellumError::Validation(format!(
+                        "Column '{}' cannot be NULL",
+                        col.name
+                    )));
+                }
+                if let Some(rule) = &col.validation_rule {
+                    check_validation_rule(&col.name, val, rule)?;
+                }
+                if (col.primary_key || col.unique)
+                    && !matches!(val, Value::Null)
+                    && candidate_rows
+                        .iter()
+                        .enumerate()
+                        .any(|(oi, other)| oi != ri && other.get(ci) == Some(val))
+                {
+                    return Err(VellumError::Validation(format!(
+                        "Duplicate value '{}' for unique/PK column '{}'",
+                        val.as_display(),
+                        col.name
+                    )));
+                }
+                if let Some(fk) = &col.foreign_key
+                    && !matches!(val, Value::Null)
+                {
+                    let target_key = fk.table.to_ascii_lowercase();
+                    let target = self.tables.get(&target_key).ok_or_else(|| {
+                        VellumError::Database(format!("FK target table '{}' not found", fk.table))
+                    })?;
+                    let target_col = target.column_index(&fk.column).ok_or_else(|| {
+                        VellumError::Database(format!(
+                            "FK target column '{}.{}' not found",
+                            fk.table, fk.column
+                        ))
+                    })?;
+                    let target_rows = if target_key == key {
+                        &candidate_rows
+                    } else {
+                        &target.rows
+                    };
+                    if !target_rows.iter().any(|r| r.get(target_col) == Some(val)) {
+                        return Err(VellumError::Validation(format!(
+                            "Foreign key constraint failed: {}.{} = '{}' not found in {}.{}",
+                            table.name,
+                            col.name,
+                            val.as_display(),
+                            fk.table,
+                            fk.column
+                        )));
+                    }
                 }
             }
         }
-        let mut affected = 0;
-        for row in &mut table.rows {
-            let matches = where_cond.is_none_or(|c| eval_where(&schema_clone, &qmap, row, c));
-            if matches {
-                for (ci, v) in &updates {
-                    if let Some(slot) = row.get_mut(*ci) {
-                        *slot = v.clone();
-                    }
-                }
-                affected += 1;
-            }
+
+        let affected = modified_indices.len();
+        if let Some(table_mut) = self.tables.get_mut(&key) {
+            table_mut.rows = candidate_rows;
         }
         Ok(QueryResult {
             columns: vec![],
@@ -1139,11 +1657,18 @@ impl Database {
 
     pub fn unique_table_names(&self) -> Vec<String> {
         let mut seen = HashSet::new();
-        self.tables
+        let mut names: Vec<String> = self
+            .tables
             .values()
             .filter(|t| seen.insert(t.name.clone()))
             .map(|t| t.name.clone())
-            .collect()
+            .collect();
+        names.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        names
     }
 }
 
@@ -1155,21 +1680,20 @@ fn check_validation_rule(col_name: &str, val: &Value, rule: &str) -> Result<()> 
         )));
     }
     if let Some(rest) = r.strip_prefix(">=") {
-        if let (Some(v), Ok(t)) = (val.as_f64(), rest.trim().parse::<f64>()) {
-            if v < t {
-                return Err(VellumError::Validation(format!(
-                    "'{col_name}' must be >= {t}"
-                )));
-            }
+        if let (Some(v), Ok(t)) = (val.as_f64(), rest.trim().parse::<f64>())
+            && v < t
+        {
+            return Err(VellumError::Validation(format!(
+                "'{col_name}' must be >= {t}"
+            )));
         }
-    } else if let Some(rest) = r.strip_prefix('>') {
-        if let (Some(v), Ok(t)) = (val.as_f64(), rest.trim().parse::<f64>()) {
-            if v <= t {
-                return Err(VellumError::Validation(format!(
-                    "'{col_name}' must be > {t}"
-                )));
-            }
-        }
+    } else if let Some(rest) = r.strip_prefix('>')
+        && let (Some(v), Ok(t)) = (val.as_f64(), rest.trim().parse::<f64>())
+        && v <= t
+    {
+        return Err(VellumError::Validation(format!(
+            "'{col_name}' must be > {t}"
+        )));
     }
     Ok(())
 }
@@ -1193,10 +1717,18 @@ fn eval_aggregate(
         .unwrap_or("")
         .trim()
         .to_ascii_uppercase();
-    let arg = expr
+    let open = expr
         .find('(')
-        .and_then(|o| expr.rfind(')').map(|c| expr[o + 1..c].trim()))
-        .unwrap_or("*");
+        .ok_or_else(|| VellumError::Database(format!("Malformed aggregate '{expr}'")))?;
+    let close = expr
+        .rfind(')')
+        .ok_or_else(|| VellumError::Database(format!("Malformed aggregate '{expr}'")))?;
+    if close <= open {
+        return Err(VellumError::Database(format!(
+            "Malformed aggregate '{expr}'"
+        )));
+    }
+    let arg = expr[open + 1..close].trim();
     if fn_name == "COUNT" {
         if arg == "*" {
             return Ok(Value::Integer(rows.len() as i64));
@@ -1228,11 +1760,20 @@ fn eval_aggregate(
 }
 
 fn find_col_idx(table: &Table, qmap: &[String], raw_lower: &str) -> Option<usize> {
-    let clean = raw_lower.trim_matches('"');
-    if let Some(p) = qmap.iter().position(|q| q == clean) {
+    let clean = unquote_ident(raw_lower);
+    if let Some(p) = qmap.iter().position(|q| q == &clean) {
         return Some(p);
     }
-    table.column_index(clean)
+    table.column_index(&clean)
+}
+
+fn unquote_ident(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        t[1..t.len() - 1].replace("\"\"", "\"")
+    } else {
+        t.to_string()
+    }
 }
 
 fn parse_sql_value(raw: &str, col_type: &ColumnType) -> Value {
@@ -1248,25 +1789,439 @@ fn parse_sql_value(raw: &str, col_type: &ColumnType) -> Value {
 }
 
 fn split_clause(s: &str) -> (&str, &str) {
-    if let Some(sp) = s.find(char::is_whitespace) {
-        (&s[..sp], s[sp..].trim())
-    } else {
-        (s, "")
+    let bytes = s.as_bytes();
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            if in_double && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                i += 2;
+                continue;
+            }
+            in_double = !in_double;
+        } else if !in_double && b.is_ascii_whitespace() {
+            return (&s[..i], s[i..].trim());
+        }
+        i += 1;
     }
+    (s, "")
+}
+
+/// Strips `--` line comments and `/* ... */` block comments outside quotes.
+fn strip_sql_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            out.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            out.push(c);
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else {
+                    in_double = false;
+                }
+            }
+        } else if c == '\'' {
+            in_single = true;
+            out.push(c);
+        } else if c == '"' {
+            in_double = true;
+            out.push(c);
+        } else if c == '-' && chars.peek() == Some(&'-') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if nc == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            out.push(' ');
+            while let Some(nc) = chars.next() {
+                if nc == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn bind_sql_params(sql: &str, params: &[Value]) -> Result<String> {
+    let mut out = String::with_capacity(sql.len() + params.len() * 8);
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut p_idx = 0usize;
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            out.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            out.push(c);
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else {
+                    in_double = false;
+                }
+            }
+        } else if c == '\'' {
+            in_single = true;
+            out.push(c);
+        } else if c == '"' {
+            in_double = true;
+            out.push(c);
+        } else if c == '-' && chars.peek() == Some(&'-') {
+            out.push(c);
+            if let Some(d2) = chars.next() {
+                out.push(d2);
+            }
+            for nc in chars.by_ref() {
+                out.push(nc);
+                if nc == '\n' {
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            out.push(c);
+            if let Some(star) = chars.next() {
+                out.push(star);
+            }
+            while let Some(nc) = chars.next() {
+                out.push(nc);
+                if nc == '*' && chars.peek() == Some(&'/') {
+                    if let Some(sl) = chars.next() {
+                        out.push(sl);
+                    }
+                    break;
+                }
+            }
+        } else if c == '?' {
+            let val = params.get(p_idx).ok_or_else(|| {
+                VellumError::Database(format!(
+                    "Missing SQL parameter for placeholder #{}",
+                    p_idx + 1
+                ))
+            })?;
+            out.push_str(&val.to_sql_literal());
+            p_idx += 1;
+        } else {
+            out.push(c);
+        }
+    }
+    if p_idx != params.len() {
+        return Err(VellumError::Database(format!(
+            "Unused SQL parameter(s): got {}, expected {p_idx}",
+            params.len()
+        )));
+    }
+    Ok(out)
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn match_words_ci_at(bytes: &[u8], start: usize, words: &[&str]) -> Option<usize> {
+    if words.is_empty() {
+        return None;
+    }
+    if start > 0 && is_ident_byte(bytes[start - 1]) {
+        return None;
+    }
+    let mut pos = start;
+    for (wi, &word) in words.iter().enumerate() {
+        if wi > 0 {
+            let ws_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos == ws_start {
+                return None;
+            }
+        }
+        let wb = word.as_bytes();
+        if pos + wb.len() > bytes.len() {
+            return None;
+        }
+        if !bytes[pos..pos + wb.len()].eq_ignore_ascii_case(wb) {
+            return None;
+        }
+        pos += wb.len();
+    }
+    if pos < bytes.len() && is_ident_byte(bytes[pos]) {
+        return None;
+    }
+    Some(pos)
+}
+
+fn strip_leading_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let trimmed = s.trim_start();
+    let words: Vec<&str> = kw.split_whitespace().collect();
+    let end = match_words_ci_at(trimmed.as_bytes(), 0, &words)?;
+    Some(trimmed[end..].trim())
+}
+
+fn starts_with_word_ci(s: &str, word: &str) -> bool {
+    strip_leading_kw(s, word).is_some()
+}
+
+/// Finds the first `(start, end)` byte span of `kw` (ASCII case-insensitive, word-bounded)
+/// at top level (paren depth 0) outside single and double quotes.
+fn find_keyword_span_ci_outside_quotes(s: &str, kw: &str) -> Option<(usize, usize)> {
+    let words: Vec<&str> = kw.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => {
+                    if let Some(end) = match_words_ci_at(bytes, i, &words) {
+                        return Some((i, end));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn find_keyword_ci_outside_quotes(s: &str, kw: &str) -> Option<usize> {
+    find_keyword_span_ci_outside_quotes(s, kw).map(|(start, _)| start)
+}
+
+fn earliest_kw_pos(s: &str, keywords: &[&str]) -> Option<usize> {
+    keywords
+        .iter()
+        .filter_map(|kw| find_keyword_span_ci_outside_quotes(s, kw).map(|(st, _)| st))
+        .min()
+}
+
+fn find_char_outside_quotes(s: &str, target: char) -> Option<usize> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut iter = s.char_indices().peekable();
+    while let Some((i, c)) = iter.next() {
+        if in_single {
+            if c == '\'' {
+                if iter.peek().is_some_and(|&(_, nc)| nc == '\'') {
+                    iter.next();
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if c == '"' {
+                if iter.peek().is_some_and(|&(_, nc)| nc == '"') {
+                    iter.next();
+                } else {
+                    in_double = false;
+                }
+            }
+        } else if c == '\'' {
+            in_single = true;
+        } else if c == '"' {
+            in_double = true;
+        } else if c == target {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn rfind_char_outside_quotes(s: &str, target: char) -> Option<usize> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut last = None;
+    let mut iter = s.char_indices().peekable();
+    while let Some((i, c)) = iter.next() {
+        if in_single {
+            if c == '\'' {
+                if iter.peek().is_some_and(|&(_, nc)| nc == '\'') {
+                    iter.next();
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            if c == '"' {
+                if iter.peek().is_some_and(|&(_, nc)| nc == '"') {
+                    iter.next();
+                } else {
+                    in_double = false;
+                }
+            }
+        } else if c == '\'' {
+            in_single = true;
+        } else if c == '"' {
+            in_double = true;
+        } else if c == target {
+            last = Some(i);
+        }
+    }
+    last
+}
+
+fn find_op_outside_quotes(s: &str, op: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let opb = op.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ if depth == 0
+                    && i + opb.len() <= bytes.len()
+                    && &bytes[i..i + opb.len()] == opb =>
+                {
+                    let prev = (i > 0).then(|| bytes[i - 1]);
+                    let next = bytes.get(i + opb.len()).copied();
+                    let part_of_longer = match op {
+                        "=" => matches!(prev, Some(b'<' | b'>' | b'!')),
+                        "<" => matches!(next, Some(b'=' | b'>')),
+                        ">" => matches!(prev, Some(b'<')) || matches!(next, Some(b'=')),
+                        _ => false,
+                    };
+                    if !part_of_longer {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn split_statements(script: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut in_quote = false;
-    for c in script.chars() {
-        match c {
-            '\'' => {
-                in_quote = !in_quote;
-                cur.push(c);
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            cur.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else {
+                    in_single = false;
+                }
             }
-            ';' if !in_quote => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
+        } else if in_double {
+            cur.push(c);
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else {
+                    in_double = false;
+                }
+            }
+        } else {
+            match c {
+                '\'' => {
+                    in_single = true;
+                    cur.push(c);
+                }
+                '"' => {
+                    in_double = true;
+                    cur.push(c);
+                }
+                ';' => out.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
         }
     }
     if !cur.trim().is_empty() {
@@ -1275,27 +2230,52 @@ fn split_statements(script: &str) -> Vec<String> {
     out
 }
 
-fn split_top_level_commas(s: &str) -> Vec<String> {
+fn split_top_level_outside_quotes(s: &str, delim: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
-    let mut depth = 0i32;
-    let mut in_quote = false;
-    for c in s.chars() {
-        match c {
-            '\'' => {
-                in_quote = !in_quote;
-                cur.push(c);
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            cur.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else {
+                    in_single = false;
+                }
             }
-            '(' if !in_quote => {
-                depth += 1;
-                cur.push(c);
+        } else if in_double {
+            cur.push(c);
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else {
+                    in_double = false;
+                }
             }
-            ')' if !in_quote => {
-                depth = (depth - 1).max(0);
-                cur.push(c);
-            }
-            ',' if !in_quote && depth == 0 => parts.push(std::mem::take(&mut cur)),
-            _ => cur.push(c),
+        } else if c == '\'' {
+            in_single = true;
+            cur.push(c);
+        } else if c == '"' {
+            in_double = true;
+            cur.push(c);
+        } else if c == '(' {
+            depth += 1;
+            cur.push(c);
+        } else if c == ')' {
+            depth = depth.saturating_sub(1);
+            cur.push(c);
+        } else if c == delim && depth == 0 {
+            parts.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
         }
     }
     if !cur.trim().is_empty() {
@@ -1304,89 +2284,461 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
     parts
 }
 
-fn parse_references(part: &str) -> Option<ForeignKey> {
-    let upper = part.to_ascii_uppercase();
-    let r = upper.find("REFERENCES ")?;
-    let rest = part[r + 11..].trim();
-    let open = rest.find('(')?;
-    let close = rest.find(')')?;
-    Some(ForeignKey {
-        table: rest[..open].trim().trim_matches('"').to_string(),
-        column: rest[open + 1..close].trim().trim_matches('"').to_string(),
+/// Splits a SQL spec string on whitespace while preserving quoted strings.
+fn split_sql_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            cur.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else {
+                    in_single = false;
+                }
+            }
+        } else if in_double {
+            cur.push(c);
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else {
+                    in_double = false;
+                }
+            }
+        } else if c == '\'' {
+            in_single = true;
+            cur.push(c);
+        } else if c == '"' {
+            in_double = true;
+            cur.push(c);
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn has_word(tokens: &[String], word: &str) -> bool {
+    tokens.iter().any(|t| t.eq_ignore_ascii_case(word))
+}
+
+fn has_word_seq(tokens: &[String], seq: &[&str]) -> bool {
+    if seq.is_empty() || tokens.len() < seq.len() {
+        return false;
+    }
+    tokens.windows(seq.len()).any(|w| {
+        w.iter()
+            .zip(seq.iter())
+            .all(|(t, s)| t.eq_ignore_ascii_case(s))
     })
 }
 
-fn eval_where(table: &Table, qmap: &[String], row: &[Value], cond: &str) -> bool {
-    let upper = cond.to_ascii_uppercase();
-    if let Some(pos) = upper.find(" OR ") {
-        return eval_where(table, qmap, row, &cond[..pos])
-            || eval_where(table, qmap, row, &cond[pos + 4..]);
+fn parse_default_token(tokens: &[String]) -> Option<String> {
+    let idx = tokens
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("DEFAULT"))?;
+    tokens.get(idx + 1).cloned()
+}
+
+fn parse_paren_list(s: &str) -> Result<Option<Vec<String>>> {
+    let t = s.trim();
+    if !t.starts_with('(') {
+        return Ok(None);
     }
-    if let Some(pos) = upper.find(" AND ") {
-        return eval_where(table, qmap, row, &cond[..pos])
-            && eval_where(table, qmap, row, &cond[pos + 5..]);
+    let close = find_char_outside_quotes(t, ')')
+        .ok_or_else(|| VellumError::Database(format!("Missing ')' in '{t}'")))?;
+    if close == 0 {
+        return Err(VellumError::Database(format!(
+            "Mismatched parentheses in '{t}'"
+        )));
     }
-    if let Some(pos) = upper.find(" IS NOT NULL") {
-        let lhs = cond[..pos].trim().to_ascii_lowercase();
-        return find_col_idx(table, qmap, &lhs).is_some_and(|ci| !matches!(row[ci], Value::Null));
+    let items = split_top_level_outside_quotes(&t[1..close], ',')
+        .into_iter()
+        .map(|c| unquote_ident(&c))
+        .collect();
+    Ok(Some(items))
+}
+
+fn parse_references(part: &str) -> Result<Option<ForeignKey>> {
+    let Some((_, ref_end)) = find_keyword_span_ci_outside_quotes(part, "REFERENCES") else {
+        return Ok(None);
+    };
+    let rest = part[ref_end..].trim();
+    let open = find_char_outside_quotes(rest, '(')
+        .ok_or_else(|| VellumError::Database("Missing '(' in REFERENCES clause".into()))?;
+    let close = find_char_outside_quotes(rest, ')')
+        .ok_or_else(|| VellumError::Database("Missing ')' in REFERENCES clause".into()))?;
+    if close <= open {
+        return Err(VellumError::Database(
+            "Mismatched parentheses in REFERENCES clause".into(),
+        ));
     }
-    if let Some(pos) = upper.find(" IS NULL") {
-        let lhs = cond[..pos].trim().to_ascii_lowercase();
-        return find_col_idx(table, qmap, &lhs).is_some_and(|ci| matches!(row[ci], Value::Null));
-    }
-    if let Some(pos) = upper.find(" IN (") {
-        let lhs = cond[..pos].trim().to_ascii_lowercase();
-        let rest = &cond[pos + 5..];
-        let close = rest.rfind(')').unwrap_or(rest.len());
-        let Some(ci) = find_col_idx(table, qmap, &lhs) else {
-            return false;
-        };
-        let lv = &row[ci];
-        return split_top_level_commas(&rest[..close]).iter().any(|item| {
-            let rv = parse_sql_value(item, &table.columns[ci].col_type);
-            lv.cmp_order(&rv) == std::cmp::Ordering::Equal
-        });
-    }
-    for op in ["!=", "<>", "<=", ">=", "=", "<", ">"] {
-        if let Some(pos) = cond.find(op) {
-            let lhs = cond[..pos].trim().to_ascii_lowercase();
-            let rhs_raw = &cond[pos + op.len()..];
-            let Some(ci) = find_col_idx(table, qmap, &lhs) else {
-                return false;
-            };
-            let lv = &row[ci];
-            let rv = parse_sql_value(rhs_raw, &table.columns[ci].col_type);
-            let ord = lv.cmp_order(&rv);
-            return match op {
-                "=" => ord == std::cmp::Ordering::Equal,
-                "!=" | "<>" => ord != std::cmp::Ordering::Equal,
-                "<" => ord == std::cmp::Ordering::Less,
-                "<=" => ord != std::cmp::Ordering::Greater,
-                ">" => ord == std::cmp::Ordering::Greater,
-                ">=" => ord != std::cmp::Ordering::Less,
-                _ => false,
-            };
+    Ok(Some(ForeignKey {
+        table: unquote_ident(&rest[..open]),
+        column: unquote_ident(&rest[open + 1..close]),
+    }))
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        if !(cur.starts_with('(') && cur.ends_with(')')) {
+            break;
+        }
+        let mut depth = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut wraps_all = true;
+        let mut iter = cur.char_indices().peekable();
+        while let Some((idx, c)) = iter.next() {
+            if in_single {
+                if c == '\'' {
+                    if iter.peek().is_some_and(|&(_, nc)| nc == '\'') {
+                        iter.next();
+                    } else {
+                        in_single = false;
+                    }
+                }
+            } else if in_double {
+                if c == '"' {
+                    if iter.peek().is_some_and(|&(_, nc)| nc == '"') {
+                        iter.next();
+                    } else {
+                        in_double = false;
+                    }
+                }
+            } else if c == '\'' {
+                in_single = true;
+            } else if c == '"' {
+                in_double = true;
+            } else if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx + 1 < cur.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if wraps_all && depth == 0 {
+            cur = cur[1..cur.len() - 1].trim();
+        } else {
+            break;
         }
     }
-    if let Some(pos) = upper.find(" LIKE ") {
-        let lhs = cond[..pos].trim().to_ascii_lowercase();
-        let pattern = cond[pos + 6..].trim().trim_matches('\'').to_lowercase();
-        let Some(ci) = find_col_idx(table, qmap, &lhs) else {
-            return false;
-        };
-        let text = row[ci].as_display().to_lowercase();
-        let needle = pattern.trim_matches('%');
-        return if pattern.starts_with('%') && pattern.ends_with('%') {
-            text.contains(needle)
-        } else if pattern.starts_with('%') {
-            text.ends_with(needle)
-        } else if pattern.ends_with('%') {
-            text.starts_with(needle)
+    cur
+}
+
+/// Splits on top-level `AND`, skipping the single `AND` that belongs to a `BETWEEN ... AND ...`.
+fn split_top_level_and(cond: &str) -> Option<(&str, &str)> {
+    let bytes = cond.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut skip_next_and = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
         } else {
-            text == needle
-        };
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => {
+                    if let Some(end) = match_words_ci_at(bytes, i, &["BETWEEN"]) {
+                        skip_next_and = true;
+                        i = end;
+                        continue;
+                    }
+                    if let Some(end) = match_words_ci_at(bytes, i, &["AND"]) {
+                        if skip_next_and {
+                            skip_next_and = false;
+                            i = end;
+                            continue;
+                        }
+                        return Some((cond[..i].trim(), cond[end..].trim()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
     }
-    true
+    None
+}
+
+/// O(n*m) SQL `LIKE` pattern matcher supporting arbitrary `%` (0+ chars) and `_` (1 char).
+fn like_match(text: &str, pattern: &str) -> bool {
+    let tc: Vec<char> = text.chars().collect();
+    let pc: Vec<char> = pattern.chars().collect();
+    let m = pc.len();
+    let mut prev = vec![false; m + 1];
+    let mut cur = vec![false; m + 1];
+    prev[0] = true;
+    for j in 0..m {
+        if pc[j] == '%' {
+            prev[j + 1] = prev[j];
+        }
+    }
+    for &tch in &tc {
+        cur[0] = false;
+        for j in 0..m {
+            cur[j + 1] = match pc[j] {
+                '%' => prev[j + 1] || cur[j],
+                '_' => prev[j],
+                pch => prev[j] && pch == tch,
+            };
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[m]
+}
+
+fn eval_where(table: &Table, qmap: &[String], row: &[Value], cond: &str) -> Result<bool> {
+    let cond = strip_outer_parens(cond);
+    if cond.is_empty() {
+        return Err(VellumError::Database("Empty WHERE condition".into()));
+    }
+    if let Some((or_s, or_e)) = find_keyword_span_ci_outside_quotes(cond, "OR") {
+        let lhs = eval_where(table, qmap, row, &cond[..or_s])?;
+        if lhs {
+            return Ok(true);
+        }
+        return eval_where(table, qmap, row, &cond[or_e..]);
+    }
+    if let Some((lhs, rhs)) = split_top_level_and(cond) {
+        if !eval_where(table, qmap, row, lhs)? {
+            return Ok(false);
+        }
+        return eval_where(table, qmap, row, rhs);
+    }
+    if let Some(inner) = strip_leading_kw(cond, "NOT") {
+        return Ok(!eval_where(table, qmap, row, inner)?);
+    }
+    if let Some((pos, _)) = find_keyword_span_ci_outside_quotes(cond, "IS NOT NULL") {
+        let lhs = cond[..pos].trim().to_ascii_lowercase();
+        let ci = find_col_idx(table, qmap, &lhs)
+            .ok_or_else(|| VellumError::Database(format!("Unknown column '{lhs}' in WHERE")))?;
+        return Ok(!matches!(row.get(ci), Some(Value::Null) | None));
+    }
+    if let Some((pos, _)) = find_keyword_span_ci_outside_quotes(cond, "IS NULL") {
+        let lhs = cond[..pos].trim().to_ascii_lowercase();
+        let ci = find_col_idx(table, qmap, &lhs)
+            .ok_or_else(|| VellumError::Database(format!("Unknown column '{lhs}' in WHERE")))?;
+        return Ok(matches!(row.get(ci), Some(Value::Null) | None));
+    }
+    if let Some((neg, bs, be)) = find_keyword_span_ci_outside_quotes(cond, "NOT BETWEEN")
+        .map(|(s, e)| (true, s, e))
+        .or_else(|| {
+            find_keyword_span_ci_outside_quotes(cond, "BETWEEN").map(|(s, e)| (false, s, e))
+        })
+    {
+        let lhs = cond[..bs].trim().to_ascii_lowercase();
+        let rest = cond[be..].trim();
+        let (and_s, and_e) = find_keyword_span_ci_outside_quotes(rest, "AND")
+            .ok_or_else(|| VellumError::Database("BETWEEN requires AND".into()))?;
+        let ci = find_col_idx(table, qmap, &lhs)
+            .ok_or_else(|| VellumError::Database(format!("Unknown column '{lhs}' in WHERE")))?;
+        let lv = row.get(ci).unwrap_or(&Value::Null);
+        let lo = parse_sql_value(&rest[..and_s], &table.columns[ci].col_type);
+        let hi = parse_sql_value(&rest[and_e..], &table.columns[ci].col_type);
+        if matches!(lv, Value::Null) || matches!(lo, Value::Null) || matches!(hi, Value::Null) {
+            return Ok(false);
+        }
+        let in_range = sql_cmp(lv, &lo).is_some_and(|o| o != Ordering::Less)
+            && sql_cmp(lv, &hi).is_some_and(|o| o != Ordering::Greater);
+        return Ok(if neg { !in_range } else { in_range });
+    }
+    if let Some((neg, pos, end)) = find_keyword_span_ci_outside_quotes(cond, "NOT IN")
+        .map(|(s, e)| (true, s, e))
+        .or_else(|| find_keyword_span_ci_outside_quotes(cond, "IN").map(|(s, e)| (false, s, e)))
+    {
+        let lhs = cond[..pos].trim().to_ascii_lowercase();
+        let rest = cond[end..].trim();
+        let open = find_char_outside_quotes(rest, '(')
+            .ok_or_else(|| VellumError::Database("IN requires '('".into()))?;
+        let close = rfind_char_outside_quotes(rest, ')')
+            .ok_or_else(|| VellumError::Database("IN requires ')'".into()))?;
+        if close <= open {
+            return Err(VellumError::Database("Mismatched parentheses in IN".into()));
+        }
+        let ci = find_col_idx(table, qmap, &lhs)
+            .ok_or_else(|| VellumError::Database(format!("Unknown column '{lhs}' in WHERE")))?;
+        let lv = row.get(ci).unwrap_or(&Value::Null);
+        if matches!(lv, Value::Null) {
+            return Ok(false);
+        }
+        let found = split_top_level_outside_quotes(&rest[open + 1..close], ',')
+            .iter()
+            .any(|item| {
+                let rv = parse_sql_value(item, &table.columns[ci].col_type);
+                sql_cmp(lv, &rv) == Some(Ordering::Equal)
+            });
+        return Ok(if neg { !found } else { found });
+    }
+    if let Some((neg, pos, end)) = find_keyword_span_ci_outside_quotes(cond, "NOT LIKE")
+        .map(|(s, e)| (true, s, e))
+        .or_else(|| find_keyword_span_ci_outside_quotes(cond, "LIKE").map(|(s, e)| (false, s, e)))
+    {
+        let lhs = cond[..pos].trim().to_ascii_lowercase();
+        let ci = find_col_idx(table, qmap, &lhs)
+            .ok_or_else(|| VellumError::Database(format!("Unknown column '{lhs}' in WHERE")))?;
+        let lv = row.get(ci).unwrap_or(&Value::Null);
+        if matches!(lv, Value::Null) {
+            return Ok(false);
+        }
+        let pat_val = parse_sql_value(&cond[end..], &ColumnType::Text);
+        if matches!(pat_val, Value::Null) {
+            return Ok(false);
+        }
+        let matched = like_match(
+            &lv.as_display().to_lowercase(),
+            &pat_val.as_display().to_lowercase(),
+        );
+        return Ok(if neg { !matched } else { matched });
+    }
+    for op in ["!=", "<>", "<=", ">=", "=", "<", ">"] {
+        if let Some(pos) = find_op_outside_quotes(cond, op) {
+            let lhs = cond[..pos].trim().to_ascii_lowercase();
+            let rhs_raw = &cond[pos + op.len()..];
+            let ci = find_col_idx(table, qmap, &lhs)
+                .ok_or_else(|| VellumError::Database(format!("Unknown column '{lhs}' in WHERE")))?;
+            let lv = row.get(ci).unwrap_or(&Value::Null);
+            let rv = parse_sql_value(rhs_raw, &table.columns[ci].col_type);
+            let Some(ord) = sql_cmp(lv, &rv) else {
+                return Ok(false);
+            };
+            return Ok(match op {
+                "=" => ord == Ordering::Equal,
+                "!=" | "<>" => ord != Ordering::Equal,
+                "<" => ord == Ordering::Less,
+                "<=" => ord != Ordering::Greater,
+                ">" => ord == Ordering::Greater,
+                ">=" => ord != Ordering::Less,
+                _ => false,
+            });
+        }
+    }
+    Err(VellumError::Database(format!(
+        "Invalid or unsupported WHERE condition: '{cond}'"
+    )))
+}
+
+fn eval_having_operand(
+    table: &Table,
+    qmap: &[String],
+    rows: &[&Vec<Value>],
+    gval: &Value,
+    expr: &str,
+) -> Result<Value> {
+    let trimmed = expr.trim();
+    if is_aggregate_expr(trimmed) {
+        return eval_aggregate(table, qmap, rows, trimmed);
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Ok(Value::Null);
+    }
+    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        return Ok(Value::Text(
+            trimmed[1..trimmed.len() - 1].replace("''", "'"),
+        ));
+    }
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return Ok(Value::Integer(i));
+    }
+    if let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+    {
+        return Ok(Value::Real(f));
+    }
+    if find_col_idx(table, qmap, &trimmed.to_ascii_lowercase()).is_some() {
+        return Ok(gval.clone());
+    }
+    Ok(Value::Text(trimmed.to_string()))
+}
+
+fn eval_having(
+    table: &Table,
+    qmap: &[String],
+    rows: &[&Vec<Value>],
+    gval: &Value,
+    cond: &str,
+) -> Result<bool> {
+    let cond = strip_outer_parens(cond);
+    if cond.is_empty() {
+        return Err(VellumError::Database("Empty HAVING condition".into()));
+    }
+    if let Some((or_s, or_e)) = find_keyword_span_ci_outside_quotes(cond, "OR") {
+        let lhs = eval_having(table, qmap, rows, gval, &cond[..or_s])?;
+        if lhs {
+            return Ok(true);
+        }
+        return eval_having(table, qmap, rows, gval, &cond[or_e..]);
+    }
+    if let Some((lhs, rhs)) = split_top_level_and(cond) {
+        if !eval_having(table, qmap, rows, gval, lhs)? {
+            return Ok(false);
+        }
+        return eval_having(table, qmap, rows, gval, rhs);
+    }
+    if let Some(inner) = strip_leading_kw(cond, "NOT") {
+        return Ok(!eval_having(table, qmap, rows, gval, inner)?);
+    }
+    for op in ["!=", "<>", "<=", ">=", "=", "<", ">"] {
+        if let Some(pos) = find_op_outside_quotes(cond, op) {
+            let lv = eval_having_operand(table, qmap, rows, gval, &cond[..pos])?;
+            let rv = eval_having_operand(table, qmap, rows, gval, &cond[pos + op.len()..])?;
+            let Some(ord) = sql_cmp(&lv, &rv) else {
+                return Ok(false);
+            };
+            return Ok(match op {
+                "=" => ord == Ordering::Equal,
+                "!=" | "<>" => ord != Ordering::Equal,
+                "<" => ord == Ordering::Less,
+                "<=" => ord != Ordering::Greater,
+                ">" => ord == Ordering::Greater,
+                ">=" => ord != Ordering::Less,
+                _ => false,
+            });
+        }
+    }
+    Err(VellumError::Database(format!(
+        "Invalid or unsupported HAVING condition: '{cond}'"
+    )))
 }
 
 #[cfg(test)]
@@ -1398,6 +2750,7 @@ mod tests {
         let mut db = Database::new("TestDB");
         db.execute_script(
             "-- Schema\n\
+             /* Block comment */\n\
              CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, city TEXT);\n\
              CREATE TABLE orders (id INTEGER PRIMARY KEY, cust_id INTEGER REFERENCES customers(id), total REAL);\n\
              INSERT INTO customers VALUES (1, 'Alice', 'NYC');\n\
@@ -1421,27 +2774,40 @@ mod tests {
         assert_eq!(left.rows.len(), 4);
 
         let grouped = db
-            .execute_sql("SELECT cust_id, SUM(total) FROM orders GROUP BY cust_id")
+            .execute_sql(
+                "SELECT cust_id, SUM(total) FROM orders GROUP BY cust_id HAVING SUM(total) > 60",
+            )
             .unwrap();
-        assert_eq!(grouped.rows.len(), 2);
+        assert_eq!(grouped.rows.len(), 1);
+        assert_eq!(grouped.rows[0][0], Value::Integer(1));
 
         let distinct = db
             .execute_sql("SELECT DISTINCT city FROM customers")
             .unwrap();
         assert_eq!(distinct.rows.len(), 2);
 
-        // Transaction rollback test
+        // Transaction rollback restores tables AND relationships.
         db.execute_sql("BEGIN").unwrap();
         db.execute_sql("INSERT INTO customers VALUES (4, 'Temp', 'SF')")
             .unwrap();
-        assert_eq!(db.get_table("customers").unwrap().rows.len(), 4);
+        db.execute_sql(
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, cid INTEGER REFERENCES customers(id))",
+        )
+        .unwrap();
+        assert_eq!(db.relationships.len(), 2);
         db.execute_sql("ROLLBACK").unwrap();
         assert_eq!(db.get_table("customers").unwrap().rows.len(), 3);
+        assert!(db.get_table("child").is_none());
+        assert_eq!(db.relationships.len(), 1);
 
         // ALTER TABLE
-        db.execute_sql("ALTER TABLE customers ADD COLUMN tier TEXT")
+        db.execute_sql("ALTER TABLE customers ADD COLUMN tier TEXT DEFAULT 'std'")
             .unwrap();
         assert_eq!(db.get_table("customers").unwrap().columns.len(), 4);
+        assert_eq!(
+            db.get_table("customers").unwrap().rows[0][3],
+            Value::Text("std".into())
+        );
 
         // Script round-trip
         let dump = db.export_sqlite_sql();
@@ -1469,5 +2835,212 @@ mod tests {
             .unwrap();
         assert_eq!(ins.rows.len(), 2);
         assert!(db.execute_sql("INSERT INTO t VALUES (1, 'dup')").is_err());
+        // Column count mismatch must error.
+        assert!(
+            db.execute_sql("INSERT INTO t (id, tag) VALUES (4)")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn quotes_comments_where_operators_and_like() {
+        let mut db = Database::new("ExprDB");
+        db.execute_script(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT, price REAL, unique_id INTEGER);\n\
+             INSERT INTO items VALUES (1, 'a WHERE b -- not comment', 10.0, 7);\n\
+             INSERT INTO items VALUES (2, 'alpha_beta_c', 20.0, 7);\n\
+             INSERT INTO items VALUES (3, 'gamma', NULL, 8);\n",
+        )
+        .unwrap();
+
+        // `unique_id` must NOT trigger UNIQUE constraint.
+        assert!(!db.get_table("items").unwrap().columns[3].unique);
+
+        let q = db
+            .execute_sql("SELECT * FROM items WHERE note = 'a WHERE b -- not comment'")
+            .unwrap();
+        assert_eq!(q.rows.len(), 1);
+
+        let btw = db
+            .execute_sql("SELECT * FROM items WHERE price BETWEEN 5 AND 15 AND id = 1")
+            .unwrap();
+        assert_eq!(btw.rows.len(), 1);
+
+        let not_q = db
+            .execute_sql("SELECT * FROM items WHERE NOT (id = 1 OR id = 2)")
+            .unwrap();
+        assert_eq!(not_q.rows.len(), 1);
+        assert_eq!(not_q.rows[0][0], Value::Integer(3));
+
+        let like_q = db
+            .execute_sql("SELECT * FROM items WHERE note LIKE 'a%b_c'")
+            .unwrap();
+        assert_eq!(like_q.rows.len(), 0);
+        let like_q2 = db
+            .execute_sql("SELECT * FROM items WHERE note LIKE 'a%beta_c'")
+            .unwrap();
+        assert_eq!(like_q2.rows.len(), 1);
+
+        // Unrecognized WHERE must error instead of matching everything.
+        assert!(
+            db.execute_sql("SELECT * FROM items WHERE nonsense")
+                .is_err()
+        );
+
+        // Malformed parens must not panic.
+        assert!(db.execute_sql("CREATE TABLE bad )(").is_err());
+        assert!(db.execute_sql("INSERT INTO items VALUES )(").is_err());
+
+        // NaN/Inf rejected as Real.
+        assert!(matches!(
+            Value::parse_for_type("NaN", &ColumnType::Real),
+            Value::Text(_)
+        ));
+        assert!(matches!(
+            Value::parse_for_type("inf", &ColumnType::Real),
+            Value::Text(_)
+        ));
+    }
+
+    #[test]
+    fn null_semantics_join_and_group_by_distinction() {
+        let mut db = Database::new("NullDB");
+        db.execute_script(
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, k TEXT);\n\
+             CREATE TABLE b (id INTEGER PRIMARY KEY, k TEXT);\n\
+             INSERT INTO a VALUES (1, NULL);\n\
+             INSERT INTO a VALUES (2, '');\n\
+             INSERT INTO a VALUES (3, 'x');\n\
+             INSERT INTO b VALUES (10, NULL);\n\
+             INSERT INTO b VALUES (11, 'x');\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            db.execute_sql("SELECT * FROM a WHERE k = NULL")
+                .unwrap()
+                .rows
+                .len(),
+            0
+        );
+        assert_eq!(
+            db.execute_sql("SELECT * FROM a WHERE k <> 'x'")
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.execute_sql("SELECT * FROM a WHERE k < 'z'")
+                .unwrap()
+                .rows
+                .len(),
+            2
+        );
+
+        // JOIN never matches NULL = NULL.
+        let joined = db
+            .execute_sql("SELECT a.id, b.id FROM a INNER JOIN b ON a.k = b.k")
+            .unwrap();
+        assert_eq!(joined.rows.len(), 1);
+        assert_eq!(joined.rows[0][0], Value::Integer(3));
+
+        // GROUP BY keeps NULL and empty string distinct.
+        let grouped = db
+            .execute_sql("SELECT k, COUNT(*) FROM a GROUP BY k")
+            .unwrap();
+        assert_eq!(grouped.rows.len(), 3);
+    }
+
+    #[test]
+    fn update_delete_drop_fk_and_constraints() {
+        let mut db = Database::new("FkDB");
+        db.execute_script(
+            "CREATE TABLE parents (id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL);\n\
+             CREATE TABLE kids (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parents(id));\n\
+             INSERT INTO parents VALUES (1, 'A');\n\
+             INSERT INTO parents VALUES (2, 'B');\n\
+             INSERT INTO kids VALUES (10, 1);\n",
+        )
+        .unwrap();
+
+        // UPDATE rejects unknown col, duplicate UNIQUE, NOT NULL, bad FK.
+        assert!(db.execute_sql("UPDATE parents SET missing = 'x'").is_err());
+        assert!(
+            db.execute_sql("UPDATE parents SET code = 'A' WHERE id = 2")
+                .is_err()
+        );
+        assert!(
+            db.execute_sql("UPDATE parents SET code = NULL WHERE id = 2")
+                .is_err()
+        );
+        assert!(
+            db.execute_sql("UPDATE kids SET pid = 999 WHERE id = 10")
+                .is_err()
+        );
+
+        // DELETE and DROP enforce FK restrict.
+        assert!(db.execute_sql("DELETE FROM parents WHERE id = 1").is_err());
+        assert!(db.execute_sql("DROP TABLE parents").is_err());
+        assert!(db.execute_sql("DELETE FROM parents WHERE id = 2").is_ok());
+
+        // Dropping referencing table cleans up relationships.
+        assert!(db.execute_sql("DROP TABLE kids").is_ok());
+        assert!(db.relationships.is_empty());
+    }
+
+    #[test]
+    fn script_rollback_params_csv_header_and_export_escaping() {
+        let mut db = Database::new("UtilDB");
+        db.execute_sql("CREATE TABLE \"my\"\"tbl\" (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+            .unwrap();
+        let res = db.execute_sql_params(
+            "INSERT INTO \"my\"\"tbl\" VALUES (?, ?)",
+            &[Value::Integer(1), Value::Text("O'Brien ?".into())],
+        );
+        assert!(res.is_ok());
+        let found = db
+            .execute_sql_params(
+                "SELECT name FROM \"my\"\"tbl\" WHERE id = ?",
+                &[Value::Integer(1)],
+            )
+            .unwrap();
+        assert_eq!(found.rows[0][0], Value::Text("O'Brien ?".into()));
+
+        // Export escapes double quotes in identifier.
+        let dump = db.export_sqlite_sql();
+        assert!(dump.contains("\"my\"\"tbl\""));
+
+        // Failing script rolls back earlier statements.
+        assert!(
+            db.execute_script(
+                "INSERT INTO \"my\"\"tbl\" VALUES (2, 'Two');\n\
+                 INSERT INTO \"my\"\"tbl\" VALUES (1, 'Dup');\n"
+            )
+            .is_err()
+        );
+        assert_eq!(db.get_table("my\"tbl").unwrap().rows.len(), 1);
+
+        // Table::import_csv maps by header names and enforces constraints.
+        let t = db.get_table_mut("my\"tbl").unwrap();
+        let n = t.import_csv("name,id\nAlice,3\nBob,4\n").unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(t.rows[1][0], Value::Integer(3));
+        assert_eq!(t.rows[1][1], Value::Text("Alice".into()));
+        assert!(t.import_csv("id,name\n3,Dup\n").is_err());
+
+        // Ragged row SELECT doesn't panic.
+        t.rows.push(vec![Value::Integer(99)]);
+        let sel = db
+            .execute_sql("SELECT id, name FROM \"my\"\"tbl\"")
+            .unwrap();
+        assert_eq!(sel.rows.last().unwrap()[1], Value::Null);
+
+        // unique_table_names is sorted deterministically.
+        db.execute_sql("CREATE TABLE zebra (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.execute_sql("CREATE TABLE apple (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        assert_eq!(db.unique_table_names(), vec!["apple", "my\"tbl", "zebra"]);
     }
 }

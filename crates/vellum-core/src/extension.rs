@@ -50,7 +50,7 @@ impl ExtensionRegistry {
             ExtensionManifest {
                 id: "vellum.codec.ooxml".into(),
                 name: "OOXML Document Codecs".into(),
-                version: "0.2.0".into(),
+                version: crate::SUITE_VERSION.into(),
                 description: "Safe DOCX, XLSX, and PPTX import/export with macro blocking.".into(),
                 kind: ExtensionKind::FormatCodec,
                 target_apps: vec!["write".into(), "grid".into(), "deck".into()],
@@ -65,7 +65,7 @@ impl ExtensionRegistry {
             ExtensionManifest {
                 id: "vellum.codec.odf".into(),
                 name: "OpenDocument Codecs".into(),
-                version: "0.2.0".into(),
+                version: crate::SUITE_VERSION.into(),
                 description: "ODT, ODS, and ODP import/export.".into(),
                 kind: ExtensionKind::FormatCodec,
                 target_apps: vec!["write".into(), "grid".into(), "deck".into()],
@@ -80,7 +80,7 @@ impl ExtensionRegistry {
             ExtensionManifest {
                 id: "vellum.viz.charts".into(),
                 name: "Vector Charts Pack".into(),
-                version: "0.2.0".into(),
+                version: crate::SUITE_VERSION.into(),
                 description: "Bar, horizontal bar, line, and pie/donut vector chart renderers."
                     .into(),
                 kind: ExtensionKind::Visualization,
@@ -92,7 +92,7 @@ impl ExtensionRegistry {
             ExtensionManifest {
                 id: "vellum.intel.local_lint".into(),
                 name: "Local Writing & Grammar Lint".into(),
-                version: "0.2.0".into(),
+                version: crate::SUITE_VERSION.into(),
                 description:
                     "Offline spellcheck, duplicate-word, passive-voice, and readability checks."
                         .into(),
@@ -105,7 +105,7 @@ impl ExtensionRegistry {
             ExtensionManifest {
                 id: "vellum.tool.cpm".into(),
                 name: "Critical Path Scheduler".into(),
-                version: "0.2.0".into(),
+                version: crate::SUITE_VERSION.into(),
                 description: "Topological forward/backward pass, ES/EF/LS/LF, and slack analysis."
                     .into(),
                 kind: ExtensionKind::ProductivityTool,
@@ -123,8 +123,41 @@ impl ExtensionRegistry {
         reg
     }
 
+    /// Registers an extension unless an existing built-in extension shares its ID.
     pub fn register(&mut self, manifest: ExtensionManifest) {
+        let _ = self.register_checked(manifest);
+    }
+
+    /// Registers an extension and returns `false` if a built-in extension blocks overwriting.
+    pub fn register_checked(&mut self, manifest: ExtensionManifest) -> bool {
+        if self
+            .extensions
+            .get(&manifest.id)
+            .is_some_and(|existing| existing.builtin)
+        {
+            return false;
+        }
         self.extensions.insert(manifest.id.clone(), manifest);
+        true
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ExtensionManifest> {
+        self.extensions.get(id)
+    }
+
+    /// Removes a non-built-in extension; returns `false` if missing or built-in.
+    pub fn unregister(&mut self, id: &str) -> bool {
+        if self.extensions.get(id).is_none_or(|m| m.builtin) {
+            return false;
+        }
+        self.extensions.remove(id).is_some()
+    }
+
+    /// Returns `true` if the extension exists, is enabled, and holds `perm`.
+    pub fn has_permission(&self, id: &str, perm: ExtensionPermission) -> bool {
+        self.extensions
+            .get(id)
+            .is_some_and(|m| m.enabled && m.permissions.contains(&perm))
     }
 
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> bool {
@@ -164,5 +197,49 @@ mod tests {
                 .iter()
                 .all(|e| e.id != "vellum.codec.odf")
         );
+    }
+
+    #[test]
+    fn builtin_protection_and_queries() {
+        let mut reg = ExtensionRegistry::with_builtins();
+        let ooxml = reg.get("vellum.codec.ooxml").unwrap();
+        assert_eq!(ooxml.version, crate::SUITE_VERSION);
+
+        let spoof = ExtensionManifest {
+            id: "vellum.codec.ooxml".into(),
+            name: "Spoof".into(),
+            version: "9.9.9".into(),
+            description: "Attempt overwrite".into(),
+            kind: ExtensionKind::FormatCodec,
+            target_apps: vec![],
+            permissions: vec![],
+            builtin: false,
+            enabled: true,
+        };
+        assert!(!reg.register_checked(spoof));
+        assert_eq!(
+            reg.get("vellum.codec.ooxml").unwrap().name,
+            "OOXML Document Codecs"
+        );
+        assert!(!reg.unregister("vellum.codec.ooxml"));
+        assert!(reg.has_permission("vellum.codec.ooxml", ExtensionPermission::ExportFile));
+        assert!(reg.set_enabled("vellum.codec.ooxml", false));
+        assert!(!reg.has_permission("vellum.codec.ooxml", ExtensionPermission::ExportFile));
+
+        let custom = ExtensionManifest {
+            id: "local.custom.tool".into(),
+            name: "Custom Tool".into(),
+            version: "0.1.0".into(),
+            description: "User extension".into(),
+            kind: ExtensionKind::ProductivityTool,
+            target_apps: vec!["write".into()],
+            permissions: vec![ExtensionPermission::ReadDocument],
+            builtin: false,
+            enabled: true,
+        };
+        assert!(reg.register_checked(custom));
+        assert!(reg.has_permission("local.custom.tool", ExtensionPermission::ReadDocument));
+        assert!(reg.unregister("local.custom.tool"));
+        assert!(reg.get("local.custom.tool").is_none());
     }
 }

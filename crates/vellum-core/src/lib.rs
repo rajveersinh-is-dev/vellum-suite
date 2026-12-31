@@ -13,6 +13,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -88,6 +90,79 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
+/// Atomically writes bytes to `path` via temp file + `sync_all()` + rename.
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let pid = std::process::id();
+    let seq = next_id();
+    let tmp_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.vtmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VellumError::Io(e.to_string()));
+    }
+
+    #[cfg(target_os = "windows")]
+    if path.exists() {
+        let swap_path = path.with_file_name(format!(".{file_name}.{pid}.{seq}.vswap"));
+        let _ = fs::remove_file(&swap_path);
+        if let Err(e) = fs::rename(path, &swap_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(VellumError::Io(format!(
+                "Failed to stage existing file '{}' for atomic replace: {e}",
+                path.display()
+            )));
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let restore_err = fs::rename(&swap_path, path).err();
+            let _ = fs::remove_file(&tmp_path);
+            return match restore_err {
+                None => Err(VellumError::Io(format!(
+                    "Failed to replace '{}': {e}",
+                    path.display()
+                ))),
+                Some(re) => Err(VellumError::Io(format!(
+                    "Failed to replace '{}': {e} (swap rollback also failed: {re})",
+                    path.display()
+                ))),
+            };
+        }
+        let _ = fs::remove_file(&swap_path);
+        return Ok(());
+    }
+
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        VellumError::Io(format!("Failed to replace '{}': {e}", path.display()))
+    })
+}
+
+/// Standard document metadata shared across Vellum Suite applications.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DocumentMetadata {
+    pub title: String,
+    pub author: String,
+    pub subject: String,
+    pub keywords: String,
+    pub created: String,
+    pub modified: String,
+    pub generator: String,
+}
+
 /// RGBA color stored compactly (4 bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ColorRgba {
@@ -125,25 +200,42 @@ impl ColorRgba {
         format!("{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
 
+    /// Formats color as 8-digit uppercase `RRGGBBAA` hex without leading `#`.
+    pub fn to_hex_rgba(&self) -> String {
+        format!("{:02X}{:02X}{:02X}{:02X}", self.r, self.g, self.b, self.a)
+    }
+
     pub fn to_hash_hex(self) -> String {
         format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
 
+    /// Parses `#RGB`, `#RRGGBB`, or `#AARRGGBB` (OOXML convention), with or without `#`.
     pub fn from_hex(s: &str) -> Option<Self> {
         let h = s.trim().trim_start_matches('#');
-        if h.len() == 6 {
-            let r = u8::from_str_radix(&h[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&h[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&h[4..6], 16).ok()?;
-            Some(Self::rgb(r, g, b))
-        } else if h.len() == 8 {
-            let a = u8::from_str_radix(&h[0..2], 16).ok()?;
-            let r = u8::from_str_radix(&h[2..4], 16).ok()?;
-            let g = u8::from_str_radix(&h[4..6], 16).ok()?;
-            let b = u8::from_str_radix(&h[6..8], 16).ok()?;
-            Some(Self::rgba(r, g, b, a))
-        } else {
-            None
+        if !h.is_ascii() {
+            return None;
+        }
+        match h.len() {
+            3 => {
+                let r = u8::from_str_radix(&h[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&h[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&h[2..3], 16).ok()? * 17;
+                Some(Self::rgb(r, g, b))
+            }
+            6 => {
+                let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+                Some(Self::rgb(r, g, b))
+            }
+            8 => {
+                let a = u8::from_str_radix(&h[0..2], 16).ok()?;
+                let r = u8::from_str_radix(&h[2..4], 16).ok()?;
+                let g = u8::from_str_radix(&h[4..6], 16).ok()?;
+                let b = u8::from_str_radix(&h[6..8], 16).ok()?;
+                Some(Self::rgba(r, g, b, a))
+            }
+            _ => None,
         }
     }
 
@@ -206,7 +298,19 @@ impl PageSize {
             Self::Custom {
                 width_pt,
                 height_pt,
-            } => (width_pt.max(72.0), height_pt.max(72.0)),
+            } => {
+                let w = if width_pt.is_finite() && width_pt > 0.0 {
+                    width_pt.max(72.0)
+                } else {
+                    612.0
+                };
+                let h = if height_pt.is_finite() && height_pt > 0.0 {
+                    height_pt.max(72.0)
+                } else {
+                    792.0
+                };
+                (w, h)
+            }
         }
     }
 
@@ -238,6 +342,22 @@ pub struct Margins {
     pub right_pt: f32,
 }
 
+impl Margins {
+    /// Returns `true` when all margins are finite, non-negative, and leave positive content area.
+    pub fn is_valid(&self, page: PageSize, orientation: PageOrientation) -> bool {
+        let vals = [self.top_pt, self.bottom_pt, self.left_pt, self.right_pt];
+        if !vals.iter().all(|v| v.is_finite() && *v >= 0.0) {
+            return false;
+        }
+        let (w, h) = page.dimensions_pt();
+        let (pw, ph) = match orientation {
+            PageOrientation::Portrait => (w, h),
+            PageOrientation::Landscape => (h, w),
+        };
+        self.left_pt + self.right_pt < pw && self.top_pt + self.bottom_pt < ph
+    }
+}
+
 impl Default for Margins {
     fn default() -> Self {
         Self {
@@ -250,11 +370,14 @@ impl Default for Margins {
 }
 
 /// Generic bounded undo/redo stack using snapshots (simple, rock-solid, zero corruption).
+///
+/// Tracks a savepoint depth initialized at `Some(0)` (clean until pushed or invalidated).
 #[derive(Debug, Clone)]
 pub struct HistoryStack<T: Clone> {
     undo_stack: VecDeque<T>,
     redo_stack: Vec<T>,
     max_depth: usize,
+    saved_depth: Option<usize>,
 }
 
 impl<T: Clone> HistoryStack<T> {
@@ -263,12 +386,18 @@ impl<T: Clone> HistoryStack<T> {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             max_depth: max_depth.max(1),
+            saved_depth: Some(0),
         }
     }
 
     pub fn push(&mut self, state: T) {
+        if self.saved_depth.is_some_and(|s| self.undo_stack.len() < s) {
+            // Diverging onto a new branch invalidates a savepoint on the redo stack.
+            self.saved_depth = None;
+        }
         if self.undo_stack.len() >= self.max_depth {
             self.undo_stack.pop_front();
+            self.saved_depth = self.saved_depth.and_then(|s| s.checked_sub(1));
         }
         self.undo_stack.push_back(state);
         self.redo_stack.clear();
@@ -276,6 +405,9 @@ impl<T: Clone> HistoryStack<T> {
 
     pub fn undo(&mut self, current: T) -> Option<T> {
         let prev = self.undo_stack.pop_back()?;
+        if self.redo_stack.len() >= self.max_depth {
+            self.redo_stack.remove(0);
+        }
         self.redo_stack.push(current);
         Some(prev)
     }
@@ -284,9 +416,18 @@ impl<T: Clone> HistoryStack<T> {
         let next = self.redo_stack.pop()?;
         if self.undo_stack.len() >= self.max_depth {
             self.undo_stack.pop_front();
+            self.saved_depth = self.saved_depth.and_then(|s| s.checked_sub(1));
         }
         self.undo_stack.push_back(current);
         Some(next)
+    }
+
+    pub fn peek_undo(&self) -> Option<&T> {
+        self.undo_stack.back()
+    }
+
+    pub fn peek_redo(&self) -> Option<&T> {
+        self.redo_stack.last()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -305,9 +446,20 @@ impl<T: Clone> HistoryStack<T> {
         self.redo_stack.len()
     }
 
+    /// Marks the current history position as saved (clean).
+    pub fn mark_saved(&mut self) {
+        self.saved_depth = Some(self.undo_stack.len());
+    }
+
+    /// Returns `true` if the current history position differs from the last saved position.
+    pub fn is_dirty_since_save(&self) -> bool {
+        self.saved_depth != Some(self.undo_stack.len())
+    }
+
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.saved_depth = None;
     }
 }
 
@@ -318,16 +470,11 @@ impl<T: Clone> Default for HistoryStack<T> {
 }
 
 /// Application theme mode shared across all 10 Vellum Suite apps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeMode {
+    #[default]
     Light,
     Dark,
-}
-
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Light
-    }
 }
 
 /// Shared suite preferences persisted locally.
@@ -385,21 +532,65 @@ impl SuitePreferences {
         PathBuf::from(".vellum-suite")
     }
 
-    pub fn load() -> Self {
+    pub fn load_with_warning() -> (Self, Option<String>) {
         let path = Self::config_dir().join("preferences.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::load_from_with_warning(&path)
+    }
+
+    pub fn load_from_with_warning(path: &Path) -> (Self, Option<String>) {
+        let text = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), None);
+            }
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "Could not read preferences '{}': {e}",
+                        path.display()
+                    )),
+                );
+            }
+        };
+        match serde_json::from_str(&text) {
+            Ok(prefs) => (prefs, None),
+            Err(e) => (
+                Self::default(),
+                Some(format!(
+                    "Preferences file '{}' was invalid and reset to defaults: {e}",
+                    path.display()
+                )),
+            ),
+        }
+    }
+
+    pub fn load() -> Self {
+        Self::load_with_warning().0
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let data = serde_json::to_vec_pretty(self)?;
+        write_atomic(path, &data)
     }
 
     pub fn save(&self) -> Result<()> {
         let dir = Self::config_dir();
-        std::fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir)?;
         let path = dir.join("preferences.json");
-        let data = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, data)?;
-        Ok(())
+        self.save_to(&path)
+    }
+}
+
+fn is_reserved_windows_name(stem: &str) -> bool {
+    match stem.to_ascii_uppercase().as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        s if s.len() == 4 => {
+            let bytes = s.as_bytes();
+            let digit = bytes[3];
+            matches!(digit, b'1'..=b'9') && (s.starts_with("COM") || s.starts_with("LPT"))
+        }
+        _ => false,
     }
 }
 
@@ -407,6 +598,11 @@ impl SuitePreferences {
 pub fn validate_archive_member_path(name: &str) -> Result<PathBuf> {
     if name.contains('\0') {
         return Err(VellumError::Security("Null byte in archive path".into()));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(VellumError::Security(
+            "Control character in archive path".into(),
+        ));
     }
     let normalized = name.replace('\\', "/");
     if normalized.starts_with('/') || (normalized.len() >= 2 && normalized.as_bytes()[1] == b':') {
@@ -418,7 +614,21 @@ pub fn validate_archive_member_path(name: &str) -> Result<PathBuf> {
     let mut clean = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Normal(c) => clean.push(c),
+            Component::Normal(c) => {
+                let seg = c.to_string_lossy();
+                if seg.ends_with('.') || seg.ends_with(' ') {
+                    return Err(VellumError::Security(format!(
+                        "Trailing dot or space forbidden in archive segment: {name}"
+                    )));
+                }
+                let stem = seg.split('.').next().unwrap_or("");
+                if is_reserved_windows_name(stem) {
+                    return Err(VellumError::Security(format!(
+                        "Reserved Windows device name forbidden in archive: {name}"
+                    )));
+                }
+                clean.push(c);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(VellumError::Security(format!(
@@ -427,10 +637,15 @@ pub fn validate_archive_member_path(name: &str) -> Result<PathBuf> {
             }
         }
     }
+    if clean.as_os_str().is_empty() {
+        return Err(VellumError::Security(format!(
+            "Empty archive member path forbidden: {name}"
+        )));
+    }
     Ok(clean)
 }
 
-/// Case-insensitive substring search returning byte ranges.
+/// Case-insensitive or case-sensitive substring search returning valid byte ranges in `haystack`.
 pub fn find_all_matches(haystack: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
     if needle.is_empty() {
         return Vec::new();
@@ -441,12 +656,33 @@ pub fn find_all_matches(haystack: &str, needle: &str, case_sensitive: bool) -> V
             .map(|(i, m)| (i, i + m.len()))
             .collect()
     } else {
-        let h_lower = haystack.to_lowercase();
         let n_lower = needle.to_lowercase();
-        h_lower
-            .match_indices(&n_lower)
-            .map(|(i, m)| (i, i + m.len()))
-            .collect()
+        if n_lower.is_empty() {
+            return Vec::new();
+        }
+        let mut h_lower = String::with_capacity(haystack.len());
+        let mut byte_starts = Vec::with_capacity(haystack.len());
+        let mut byte_ends = Vec::with_capacity(haystack.len());
+        for (orig_start, ch) in haystack.char_indices() {
+            let orig_end = orig_start + ch.len_utf8();
+            for lch in ch.to_lowercase() {
+                let len = lch.len_utf8();
+                h_lower.push(lch);
+                for _ in 0..len {
+                    byte_starts.push(orig_start);
+                    byte_ends.push(orig_end);
+                }
+            }
+        }
+        let mut matches = Vec::new();
+        let mut search_from = 0;
+        while let Some(rel) = h_lower[search_from..].find(&n_lower) {
+            let start = search_from + rel;
+            let end = start + n_lower.len();
+            matches.push((byte_starts[start], byte_ends[end - 1]));
+            search_from = end;
+        }
+        matches
     }
 }
 
@@ -553,12 +789,25 @@ pub fn csv_escape(field: &str) -> String {
     }
 }
 
-/// Basic RFC 4180 CSV parser supporting quoted fields and escaped quotes.
-pub fn csv_parse(input: &str) -> Vec<Vec<String>> {
+/// Escapes a CSV field and neutralizes spreadsheet formula injection prefixes.
+pub fn csv_escape_formula_safe(field: &str) -> String {
+    if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        let neutralized = format!("'{field}");
+        csv_escape(&neutralized)
+    } else {
+        csv_escape(field)
+    }
+}
+
+/// RFC 4180 CSV parser with configurable delimiter and leading UTF-8 BOM stripping.
+pub fn csv_parse_with_delimiter(input: &str, delim: char) -> Vec<Vec<String>> {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut had_quote = false;
     let mut chars = input.chars().peekable();
 
     while let Some(c) = chars.next() {
@@ -573,11 +822,16 @@ pub fn csv_parse(input: &str) -> Vec<Vec<String>> {
             } else {
                 field.push(c);
             }
+        } else if c == delim {
+            row.push(std::mem::take(&mut field));
+            at_field_start = true;
+            had_quote = false;
         } else {
             match c {
-                '"' => in_quotes = true,
-                ',' => {
-                    row.push(std::mem::take(&mut field));
+                '"' if at_field_start => {
+                    in_quotes = true;
+                    at_field_start = false;
+                    had_quote = true;
                 }
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
@@ -585,20 +839,32 @@ pub fn csv_parse(input: &str) -> Vec<Vec<String>> {
                     }
                     row.push(std::mem::take(&mut field));
                     rows.push(std::mem::take(&mut row));
+                    at_field_start = true;
+                    had_quote = false;
                 }
                 '\n' => {
                     row.push(std::mem::take(&mut field));
                     rows.push(std::mem::take(&mut row));
+                    at_field_start = true;
+                    had_quote = false;
                 }
-                _ => field.push(c),
+                _ => {
+                    field.push(c);
+                    at_field_start = false;
+                }
             }
         }
     }
-    if !field.is_empty() || !row.is_empty() {
+    if !field.is_empty() || !row.is_empty() || had_quote {
         row.push(field);
         rows.push(row);
     }
     rows
+}
+
+/// Basic RFC 4180 CSV parser supporting quoted fields and escaped quotes.
+pub fn csv_parse(input: &str) -> Vec<Vec<String>> {
+    csv_parse_with_delimiter(input, ',')
 }
 
 #[cfg(test)]
@@ -613,25 +879,90 @@ mod tests {
     }
 
     #[test]
-    fn color_hex_roundtrip() {
+    fn color_hex_roundtrip_and_utf8_safety() {
         let c = ColorRgba::rgb(20, 128, 118);
         assert_eq!(ColorRgba::from_hex(&c.to_hash_hex()), Some(c));
         assert_eq!(ColorRgba::from_hex("148076"), Some(c));
+        assert_eq!(
+            ColorRgba::from_hex("#f0a"),
+            Some(ColorRgba::rgb(255, 0, 170))
+        );
+        assert_eq!(
+            ColorRgba::from_hex("80FF00AA"),
+            Some(ColorRgba::rgba(255, 0, 170, 128))
+        );
+        assert_eq!(ColorRgba::rgba(20, 128, 118, 200).to_hex_rgba(), "148076C8");
+        assert_eq!(ColorRgba::from_hex("ééé"), None);
+        assert_eq!(ColorRgba::from_hex("€€"), None);
+        assert_eq!(ColorRgba::from_hex("#zzzzzz"), None);
     }
 
     #[test]
-    fn history_undo_redo() {
+    fn history_undo_redo_and_savepoint() {
         let mut h = HistoryStack::new(3);
+        assert!(!h.is_dirty_since_save());
         h.push(1);
+        assert!(h.is_dirty_since_save());
+        assert_eq!(h.peek_undo(), Some(&1));
         h.push(2);
         h.push(3);
+        h.mark_saved();
+        assert!(!h.is_dirty_since_save());
+
         h.push(4);
+        assert!(h.is_dirty_since_save());
         assert_eq!(h.undo_len(), 3);
         assert_eq!(h.undo(5), Some(4));
+        assert!(!h.is_dirty_since_save());
+        assert_eq!(h.peek_redo(), Some(&5));
         assert_eq!(h.undo(4), Some(3));
+        assert!(h.is_dirty_since_save());
         assert_eq!(h.redo(3), Some(4));
+        assert!(!h.is_dirty_since_save());
+        h.undo(4);
         h.push(99);
         assert!(!h.can_redo());
+        // Branch divergence invalidated savepoint even though undo_len matches.
+        assert!(h.is_dirty_since_save());
+    }
+
+    #[test]
+    fn page_size_custom_and_margins_validation() {
+        assert_eq!(
+            PageSize::Custom {
+                width_pt: f32::NAN,
+                height_pt: -10.0,
+            }
+            .dimensions_pt(),
+            (612.0, 792.0)
+        );
+        assert_eq!(
+            PageSize::Custom {
+                width_pt: f32::INFINITY,
+                height_pt: 20.0,
+            }
+            .dimensions_pt(),
+            (612.0, 72.0)
+        );
+        assert!(Margins::default().is_valid(PageSize::Letter, PageOrientation::Portrait));
+        assert!(
+            !(Margins {
+                top_pt: 400.0,
+                bottom_pt: 400.0,
+                left_pt: 10.0,
+                right_pt: 10.0,
+            })
+            .is_valid(PageSize::Letter, PageOrientation::Portrait)
+        );
+        assert!(
+            !(Margins {
+                top_pt: f32::NAN,
+                bottom_pt: 0.0,
+                left_pt: 0.0,
+                right_pt: 0.0,
+            })
+            .is_valid(PageSize::Letter, PageOrientation::Portrait)
+        );
     }
 
     #[test]
@@ -641,23 +972,82 @@ mod tests {
         assert!(validate_archive_member_path("/etc/passwd").is_err());
         assert!(validate_archive_member_path("C:\\Windows\\System32").is_err());
         assert!(validate_archive_member_path("a/b/\0c").is_err());
+        assert!(validate_archive_member_path("a/b\nc").is_err());
+        assert!(validate_archive_member_path("").is_err());
+        assert!(validate_archive_member_path(".").is_err());
+        assert!(validate_archive_member_path("./").is_err());
+        assert!(validate_archive_member_path("CON").is_err());
+        assert!(validate_archive_member_path("dir/nul.txt").is_err());
+        assert!(validate_archive_member_path("dir/com1.xml").is_err());
+        assert!(validate_archive_member_path("dir/lpt9").is_err());
+        assert!(validate_archive_member_path("dir/bad.").is_err());
+        assert!(validate_archive_member_path("dir/bad ").is_err());
     }
 
     #[test]
-    fn csv_roundtrip() {
-        let input = "name,note\n\"Alice, B.\",\"He said \"\"hi\"\"\"\nBob,plain\n";
+    fn csv_bom_delimiter_quotes_and_formula_safety() {
+        let input = "\u{feff}name,note\n\"Alice, B.\",\"He said \"\"hi\"\"\"\nBob,a\"b\n";
         let rows = csv_parse(input);
         assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0], "name");
         assert_eq!(rows[1][0], "Alice, B.");
         assert_eq!(rows[1][1], "He said \"hi\"");
+        assert_eq!(rows[2][1], "a\"b");
+
+        let tsv = csv_parse_with_delimiter("a\tb\n1\t2\n", '\t');
+        assert_eq!(tsv, vec![vec!["a", "b"], vec!["1", "2"]]);
+
         assert_eq!(csv_escape("a,b"), "\"a,b\"");
+        assert_eq!(csv_escape_formula_safe("=SUM(A1)"), "'=SUM(A1)");
+        assert_eq!(csv_escape_formula_safe("+1,2"), "\"'+1,2\"");
+        assert_eq!(csv_escape_formula_safe("-5"), "'-5");
+        assert_eq!(csv_escape_formula_safe("@cmd"), "'@cmd");
+        assert_eq!(csv_escape_formula_safe("safe"), "safe");
     }
 
     #[test]
-    fn find_matches_case_modes() {
+    fn find_matches_case_modes_and_unicode() {
         let m = find_all_matches("Hello hello HELLO", "hello", false);
         assert_eq!(m.len(), 3);
         let m2 = find_all_matches("Hello hello HELLO", "hello", true);
         assert_eq!(m2, vec![(6, 11)]);
+
+        let turk = "İstanbul hello HELLO";
+        let m3 = find_all_matches(turk, "hello", false);
+        assert_eq!(m3.len(), 2);
+        for (s, e) in m3 {
+            assert!(turk[s..e].eq_ignore_ascii_case("hello"));
+        }
+
+        let sharp = "Straße hello";
+        let m4 = find_all_matches(sharp, "hello", false);
+        assert_eq!(m4.len(), 1);
+        let (s, e) = m4[0];
+        assert_eq!(&sharp[s..e], "hello");
+    }
+
+    #[test]
+    fn preferences_atomic_roundtrip_and_warning() {
+        let dir = std::env::temp_dir().join(format!("vellum_prefs_test_{}", next_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("preferences.json");
+
+        let (missing, warn) = SuitePreferences::load_from_with_warning(&path);
+        assert!(warn.is_none());
+        assert_eq!(missing.default_author, "Local User");
+
+        let mut prefs = SuitePreferences::default();
+        prefs.default_author = "Tester".into();
+        prefs.save_to(&path).unwrap();
+        let (loaded, warn) = SuitePreferences::load_from_with_warning(&path);
+        assert!(warn.is_none());
+        assert_eq!(loaded.default_author, "Tester");
+
+        fs::write(&path, "{not valid json").unwrap();
+        let (fallback, warn) = SuitePreferences::load_from_with_warning(&path);
+        assert!(warn.is_some());
+        assert_eq!(fallback.default_author, "Local User");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

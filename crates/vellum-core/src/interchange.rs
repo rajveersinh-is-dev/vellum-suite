@@ -1,9 +1,14 @@
 //! Cross-application typed interchange payloads for lossless sharing
 //! between all 10 Vellum Suite apps (local clipboard file & direct embedding).
 
-use crate::{ColorRgba, Result, SuitePreferences, VellumError, now_iso};
+use crate::{ColorRgba, Result, SuitePreferences, VellumError, now_iso, write_atomic};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Maximum allowed size of a local interchange clipboard file (16 MiB).
+pub const MAX_INTERCHANGE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChartKind {
@@ -87,27 +92,100 @@ impl InterchangeEnvelope {
 
     pub fn publish_local(&self) -> Result<PathBuf> {
         let path = Self::clipboard_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, json)?;
+        self.publish_to_path(&path)?;
         Ok(path)
+    }
+
+    fn publish_to_path(&self, path: &Path) -> Result<()> {
+        self.validate()?;
+        let json = serde_json::to_vec_pretty(self)?;
+        if json.len() > MAX_INTERCHANGE_BYTES {
+            return Err(VellumError::Security(format!(
+                "Interchange payload exceeds {} byte limit",
+                MAX_INTERCHANGE_BYTES
+            )));
+        }
+        write_atomic(path, &json)
     }
 
     pub fn load_local() -> Result<Self> {
         let path = Self::clipboard_path();
+        Self::load_from_path(&path)
+    }
+
+    fn load_from_path(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Err(VellumError::NotFound(
                 "No shared Vellum clipboard payload yet".into(),
             ));
         }
-        let text = std::fs::read_to_string(&path)?;
-        Ok(serde_json::from_str(&text)?)
+        let max = MAX_INTERCHANGE_BYTES as u64;
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > max {
+            return Err(VellumError::Security(format!(
+                "Shared clipboard file exceeds {} byte limit",
+                MAX_INTERCHANGE_BYTES
+            )));
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(max.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_INTERCHANGE_BYTES {
+            return Err(VellumError::Security(format!(
+                "Shared clipboard file exceeds {} byte limit",
+                MAX_INTERCHANGE_BYTES
+            )));
+        }
+        let env: Self = serde_json::from_slice(&bytes)?;
+        env.validate()?;
+        Ok(env)
+    }
+
+    /// Validates basic structural invariants of the envelope and its payload.
+    pub fn validate(&self) -> Result<()> {
+        if self.source_app.trim().is_empty() {
+            return Err(VellumError::Validation(
+                "Interchange source_app cannot be empty".into(),
+            ));
+        }
+        match &self.payload {
+            VellumPayload::Chart(spec) => {
+                for (label, value) in &spec.series {
+                    if !value.is_finite() {
+                        return Err(VellumError::Validation(format!(
+                            "Chart series value for '{label}' must be finite"
+                        )));
+                    }
+                }
+            }
+            VellumPayload::Table(table) => {
+                if !table.headers.is_empty() {
+                    for (ri, row) in table.rows.iter().enumerate() {
+                        if row.len() != table.headers.len() {
+                            return Err(VellumError::Validation(format!(
+                                "Table row {ri} has {} column(s), expected {}",
+                                row.len(),
+                                table.headers.len()
+                            )));
+                        }
+                    }
+                }
+            }
+            VellumPayload::DiagramSvg { .. }
+            | VellumPayload::DocumentSnippet { .. }
+            | VellumPayload::Contacts(_)
+            | VellumPayload::Events(_) => {}
+        }
+        Ok(())
     }
 
     pub fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(self)?)
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
     }
 
     pub fn from_json(s: &str) -> Result<Self> {
@@ -130,12 +208,57 @@ mod tests {
                 accent: ColorRgba::ACCENT_TEAL,
             }),
         );
-        let j = env.to_json().unwrap();
+        env.validate().unwrap();
+        let j = env.to_json_pretty().unwrap();
+        assert!(j.contains('\n'));
         let back = InterchangeEnvelope::from_json(&j).unwrap();
         assert_eq!(back.source_app, "grid");
         match back.payload {
             VellumPayload::Chart(c) => assert_eq!(c.series.len(), 2),
             _ => panic!("unexpected payload"),
         }
+    }
+
+    #[test]
+    fn interchange_validation_and_atomic_io() {
+        let bad_chart = InterchangeEnvelope::new(
+            "grid",
+            VellumPayload::Chart(ChartSpec {
+                title: "Bad".into(),
+                kind: ChartKind::Line,
+                series: vec![("X".into(), f64::NAN)],
+                accent: ColorRgba::BLACK,
+            }),
+        );
+        assert!(bad_chart.validate().is_err());
+
+        let bad_table = InterchangeEnvelope::new(
+            "form",
+            VellumPayload::Table(TablePayload {
+                title: "Ragged".into(),
+                headers: vec!["A".into(), "B".into()],
+                rows: vec![vec!["only_one".into()]],
+            }),
+        );
+        assert!(bad_table.validate().is_err());
+
+        let empty_src = InterchangeEnvelope::new("  ", VellumPayload::Contacts(vec![]));
+        assert!(empty_src.validate().is_err());
+
+        let dir = std::env::temp_dir().join(format!("vellum_interop_test_{}", crate::next_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clip.json");
+        let env = InterchangeEnvelope::new(
+            "grid",
+            VellumPayload::Table(TablePayload {
+                title: "OK".into(),
+                headers: vec!["A".into()],
+                rows: vec![vec!["1".into()]],
+            }),
+        );
+        env.publish_to_path(&path).unwrap();
+        let back = InterchangeEnvelope::load_from_path(&path).unwrap();
+        assert_eq!(back.source_app, "grid");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

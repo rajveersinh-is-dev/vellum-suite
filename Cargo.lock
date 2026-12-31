@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-base"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3029,7 +3029,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3038,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-deck"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3050,7 +3050,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-deck-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3061,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-doc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-flow"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3086,7 +3086,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-form"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3098,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-formats"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "quick-xml 0.43.0",
  "serde",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-grid"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3120,19 +3120,20 @@ dependencies = [
 
 [[package]]
 name = "vellum-mail"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
  "serde",
  "vellum-core",
+ "vellum-formats",
  "vellum-storage",
  "vellum-ui",
 ]
 
 [[package]]
 name = "vellum-note"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3144,14 +3145,14 @@ dependencies = [
 
 [[package]]
 name = "vellum-pdf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "vellum-core",
 ]
 
 [[package]]
 name = "vellum-plan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3164,7 +3165,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-press"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3177,7 +3178,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-sheet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3188,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3198,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3208,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "vellum-write"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
