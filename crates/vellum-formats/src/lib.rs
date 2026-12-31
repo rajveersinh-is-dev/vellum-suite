@@ -1288,8 +1288,8 @@ pub fn export_rtf(paragraphs: &[PlainParagraph]) -> String {
                 '\t' => out.push_str("\\tab "),
                 c if c.is_ascii() => out.push(c),
                 c => {
-                    for &unit in c.encode_utf16(&mut utf16_buf) {
-                        let signed = unit as i16;
+                    for unit in c.encode_utf16(&mut utf16_buf) {
+                        let signed = *unit as i16;
                         out.push_str(&format!("\\u{signed}?"));
                     }
                 }

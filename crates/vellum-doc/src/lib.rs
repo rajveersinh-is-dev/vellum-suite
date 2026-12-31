@@ -195,6 +195,19 @@ impl Paragraph {
             self.spans.iter().map(|s| s.text.as_str()).collect()
         }
     }
+
+    /// Replaces the paragraph text and clears stale inline spans so `text` and `spans` stay in sync.
+    pub fn set_text(&mut self, text: String) {
+        self.text = text;
+        self.spans.clear();
+    }
+
+    /// Recomputes `self.text` from `self.spans` when inline spans are present.
+    pub fn sync_text_from_spans(&mut self) {
+        if !self.spans.is_empty() {
+            self.text = self.spans.iter().map(|s| s.text.as_str()).collect();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +243,7 @@ pub struct Comment {
 pub enum RevisionKind {
     Insert,
     Delete,
+    Replace,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,22 +445,43 @@ impl Document {
     pub fn generate_toc(&self) -> Vec<TocEntry> {
         let mut entries = Vec::new();
         let mut words_seen = 0usize;
+        let mut extra_pts = 0.0f32;
         let mut page = 1usize;
+        let (_, mut h) = self.page_size.dimensions_pt();
+        if self.orientation == PageOrientation::Landscape {
+            h = self.page_size.dimensions_pt().0;
+        }
+        let usable_h = (h - self.margins.top_pt - self.margins.bottom_pt - 24.0).max(200.0);
+
         for (idx, block) in self.blocks.iter().enumerate() {
             match block {
-                DocBlock::PageBreak => page += 1,
+                DocBlock::PageBreak => {
+                    page += 1;
+                    words_seen = 0;
+                    extra_pts = 0.0;
+                }
                 DocBlock::Paragraph(p) => {
+                    let est_offset = (words_seen / 350) + (extra_pts / usable_h) as usize;
+                    let t = p.effective_text();
                     if let Some(level) = p.style.heading_level() {
                         entries.push(TocEntry {
                             level,
-                            title: p.effective_text(),
+                            title: t.clone(),
                             block_index: idx,
-                            estimated_page: page + (words_seen / 350),
+                            estimated_page: page + est_offset,
                         });
                     }
-                    words_seen += p.effective_text().split_whitespace().count();
+                    words_seen += t.split_whitespace().count();
                 }
-                _ => {}
+                DocBlock::Table(t) => {
+                    extra_pts += t.rows.len() as f32 * 19.5 + 10.0;
+                }
+                DocBlock::Image(img) => {
+                    extra_pts += img.height_pt.min(180.0) + 12.0;
+                }
+                DocBlock::Chart(_) => {
+                    extra_pts += 174.0;
+                }
             }
         }
         entries
@@ -466,14 +501,17 @@ impl Document {
         if old_text == new_text {
             return;
         }
+        let kind = if new_text.len() > old_text.len() {
+            RevisionKind::Insert
+        } else if new_text.len() < old_text.len() {
+            RevisionKind::Delete
+        } else {
+            RevisionKind::Replace
+        };
         self.revisions.push(Revision {
             id: vellum_core::next_id(),
             block_index,
-            kind: if new_text.len() >= old_text.len() {
-                RevisionKind::Insert
-            } else {
-                RevisionKind::Delete
-            },
+            kind,
             author: self.author.clone(),
             old_text,
             new_text,
@@ -487,47 +525,81 @@ impl Document {
         }
     }
 
-    pub fn reject_revision(&mut self, rev_id: u64) {
+    /// Rejects a revision only if the paragraph still matches `new_text`, avoiding clobbering later edits.
+    /// Returns `true` when cleanly reverted, `false` if missing or superseded by later edits.
+    pub fn reject_revision_safe(&mut self, rev_id: u64) -> bool {
         let target = self
             .revisions
             .iter()
             .find(|r| r.id == rev_id)
-            .map(|r| (r.block_index, r.old_text.clone()));
-        if let Some((bi, old)) = target {
-            if let Some(DocBlock::Paragraph(p)) = self.blocks.get_mut(bi) {
-                p.text = old;
-                p.spans.clear();
+            .map(|r| (r.block_index, r.old_text.clone(), r.new_text.clone()));
+        let Some((bi, old, expected_new)) = target else {
+            return false;
+        };
+        let reverted = if let Some(DocBlock::Paragraph(p)) = self.blocks.get_mut(bi) {
+            if p.effective_text() == expected_new {
+                p.set_text(old);
+                true
+            } else {
+                false
             }
-            if let Some(rev) = self.revisions.iter_mut().find(|r| r.id == rev_id) {
-                rev.accepted = Some(false);
-            }
+        } else {
+            false
+        };
+        if reverted && let Some(rev) = self.revisions.iter_mut().find(|r| r.id == rev_id) {
+            rev.accepted = Some(false);
         }
+        reverted
     }
 
-    /// Replaces `{{KEY}}` placeholders across all paragraphs and tables for offline mail merge.
+    pub fn reject_revision(&mut self, rev_id: u64) {
+        let _ = self.reject_revision_safe(rev_id);
+    }
+
+    /// Replaces `{{KEY}}` placeholders across metadata, headers, footers, footnotes,
+    /// paragraphs, tables, image captions, and chart titles for offline mail merge.
     pub fn mail_merge(&self, fields: &[(&str, &str)]) -> Document {
+        let apply = |s: &mut String| {
+            for (k, v) in fields {
+                let token = format!("{{{{{k}}}}}");
+                if s.contains(&token) {
+                    *s = s.replace(&token, v);
+                }
+            }
+        };
         let mut merged = self.clone();
+        apply(&mut merged.title);
+        apply(&mut merged.header_text);
+        apply(&mut merged.footer_text);
+        for note in &mut merged.footnotes {
+            apply(&mut note.text);
+        }
         for block in &mut merged.blocks {
             match block {
                 DocBlock::Paragraph(p) => {
-                    for (k, v) in fields {
-                        let token = format!("{{{{{k}}}}}");
-                        p.text = p.text.replace(&token, v);
+                    if !p.spans.is_empty() {
                         for sp in &mut p.spans {
-                            sp.text = sp.text.replace(&token, v);
+                            apply(&mut sp.text);
                         }
+                        p.sync_text_from_spans();
+                    } else {
+                        apply(&mut p.text);
                     }
                 }
                 DocBlock::Table(t) => {
                     for row in &mut t.rows {
                         for cell in row {
-                            for (k, v) in fields {
-                                *cell = cell.replace(&format!("{{{{{k}}}}}"), v);
-                            }
+                            apply(cell);
                         }
                     }
                 }
-                _ => {}
+                DocBlock::Image(img) => {
+                    apply(&mut img.caption);
+                }
+                DocBlock::Chart(c) => {
+                    apply(&mut c.title);
+                }
+                DocBlock::PageBreak => {}
             }
         }
         merged
@@ -570,11 +642,13 @@ impl Document {
             }
             let words: Vec<&str> = text.split_whitespace().collect();
             for pair in words.windows(2) {
-                if pair[0].len() > 1 && pair[0].eq_ignore_ascii_case(pair[1]) {
+                let a = pair[0].trim_matches(|c: char| !c.is_alphanumeric());
+                let b = pair[1].trim_matches(|c: char| !c.is_alphanumeric());
+                if a.len() > 1 && a.eq_ignore_ascii_case(b) {
                     issues.push(GrammarIssue {
                         block_index: bi,
                         kind: "Repeated word".into(),
-                        message: format!("Repeated word '{}'.", pair[0]),
+                        message: format!("Repeated word '{a}'."),
                     });
                 }
             }
@@ -598,13 +672,23 @@ impl Document {
         let mut chars_no_ws = 0usize;
         let mut paragraphs = 0usize;
         let mut tables = 0usize;
+        let mut page_breaks = 0usize;
+        let mut section_words = 0usize;
+        let mut section_pages = 0usize;
 
         for block in &self.blocks {
             match block {
+                DocBlock::PageBreak => {
+                    section_pages += (section_words / 350) + 1;
+                    section_words = 0;
+                    page_breaks += 1;
+                }
                 DocBlock::Paragraph(p) => {
                     let t = p.effective_text();
+                    let wc = t.split_whitespace().count();
                     paragraphs += 1;
-                    words += t.split_whitespace().count();
+                    words += wc;
+                    section_words += wc;
                     chars += t.chars().count();
                     chars_no_ws += t.chars().filter(|c| !c.is_whitespace()).count();
                 }
@@ -612,7 +696,9 @@ impl Document {
                     tables += 1;
                     for row in &t.rows {
                         for cell in row {
-                            words += cell.split_whitespace().count();
+                            let wc = cell.split_whitespace().count();
+                            words += wc;
+                            section_words += wc;
                             chars += cell.chars().count();
                             chars_no_ws += cell.chars().filter(|c| !c.is_whitespace()).count();
                         }
@@ -621,8 +707,16 @@ impl Document {
                 _ => {}
             }
         }
-        let estimated_pages = (words / 350) + 1;
-        let reading_time_minutes = ((words as f32) / 225.0).ceil().max(1.0) as usize;
+        let estimated_pages = if words == 0 && tables == 0 && page_breaks == 0 {
+            0
+        } else {
+            section_pages + (section_words / 350) + 1
+        };
+        let reading_time_minutes = if words == 0 {
+            0
+        } else {
+            ((words as f32) / 225.0).ceil() as usize
+        };
         DocStats {
             words,
             characters: chars,
@@ -638,7 +732,8 @@ impl Document {
         let mut hits = Vec::new();
         for (bi, block) in self.blocks.iter().enumerate() {
             if let DocBlock::Paragraph(p) = block {
-                for (s, e) in find_all_matches(&p.text, query, case_sensitive) {
+                let text = p.effective_text();
+                for (s, e) in find_all_matches(&text, query, case_sensitive) {
                     hits.push((bi, s, e));
                 }
             }
@@ -653,30 +748,98 @@ impl Document {
         let mut total = 0usize;
         for block in &mut self.blocks {
             if let DocBlock::Paragraph(p) = block {
-                if case_sensitive {
-                    let count = p.text.matches(query).count();
-                    if count > 0 {
-                        p.text = p.text.replace(query, replacement);
-                        total += count;
+                if !p.spans.is_empty() {
+                    let full = p.effective_text();
+                    let matches = find_all_matches(&full, query, case_sensitive);
+                    if matches.is_empty() {
+                        continue;
+                    }
+                    let mut span_ranges = Vec::with_capacity(p.spans.len());
+                    let mut cursor = 0usize;
+                    for sp in &p.spans {
+                        let next = cursor + sp.text.len();
+                        span_ranges.push((cursor, next));
+                        cursor = next;
+                    }
+                    let crosses_boundary = matches
+                        .iter()
+                        .any(|&(ms, me)| !span_ranges.iter().any(|&(ss, se)| ms >= ss && me <= se));
+                    if crosses_boundary {
+                        p.set_text(replace_matches(&full, &matches, replacement));
+                        total += matches.len();
+                    } else {
+                        for sp in &mut p.spans {
+                            let sp_matches = find_all_matches(&sp.text, query, case_sensitive);
+                            if !sp_matches.is_empty() {
+                                sp.text = replace_matches(&sp.text, &sp_matches, replacement);
+                                total += sp_matches.len();
+                            }
+                        }
+                        p.sync_text_from_spans();
                     }
                 } else {
-                    let matches = find_all_matches(&p.text, query, false);
+                    let matches = find_all_matches(&p.text, query, case_sensitive);
                     if !matches.is_empty() {
-                        let mut out = String::with_capacity(p.text.len());
-                        let mut last = 0;
-                        for (s, e) in matches {
-                            out.push_str(&p.text[last..s]);
-                            out.push_str(replacement);
-                            last = e;
-                            total += 1;
-                        }
-                        out.push_str(&p.text[last..]);
-                        p.text = out;
+                        p.text = replace_matches(&p.text, &matches, replacement);
+                        total += matches.len();
                     }
                 }
             }
         }
         total
+    }
+
+    fn paragraph_to_plain(p: &Paragraph, num_idx: &mut usize) -> PlainParagraph {
+        let mut text = p.effective_text();
+        let heading_level = match p.style {
+            ParagraphStyle::Title => Some(0),
+            ParagraphStyle::Heading1 => Some(1),
+            ParagraphStyle::Heading2 => Some(2),
+            ParagraphStyle::Heading3 => Some(3),
+            _ => None,
+        };
+        let is_list_item = matches!(
+            p.style,
+            ParagraphStyle::BulletItem | ParagraphStyle::NumberedItem
+        );
+        let mut runs: Vec<RichRun> = p
+            .spans
+            .iter()
+            .map(|s| RichRun {
+                text: s.text.clone(),
+                bold: s.bold,
+                italic: s.italic,
+                underline: s.underline,
+                color: s.color,
+                font_size_pt: s.font_size_pt,
+                hyperlink: s.hyperlink.clone(),
+            })
+            .collect();
+        match p.style {
+            ParagraphStyle::NumberedItem => {
+                *num_idx += 1;
+                if strip_numbered_prefix(&text).is_none() {
+                    let prefix = format!("{num_idx}. ");
+                    text = format!("{prefix}{text}");
+                    if !runs.is_empty() {
+                        runs.insert(0, RichRun::plain(prefix));
+                    }
+                }
+            }
+            _ => {
+                *num_idx = 0;
+            }
+        }
+        PlainParagraph {
+            text,
+            heading_level,
+            bold: p.bold,
+            italic: p.italic,
+            underline: p.underline,
+            align: Some(p.align.to_ooxml().to_string()),
+            is_list_item,
+            runs,
+        }
     }
 
     pub fn to_docx_package(&self) -> RichDocPackage {
@@ -687,55 +850,76 @@ impl Document {
             footer_text: (!self.footer_text.is_empty()).then(|| self.footer_text.clone()),
             ..Default::default()
         };
+        let mut num_idx = 0usize;
         for b in &self.blocks {
             match b {
                 DocBlock::Paragraph(p) => {
-                    pkg.paragraphs.push(PlainParagraph {
-                        text: p.text.clone(),
-                        heading_level: p.style.heading_level(),
-                        bold: p.bold,
-                        italic: p.italic,
-                        underline: p.underline,
-                        align: Some(p.align.to_ooxml().to_string()),
-                        is_list_item: matches!(
-                            p.style,
-                            ParagraphStyle::BulletItem | ParagraphStyle::NumberedItem
-                        ),
-                        runs: p
-                            .spans
-                            .iter()
-                            .map(|s| RichRun {
-                                text: s.text.clone(),
-                                bold: s.bold,
-                                italic: s.italic,
-                                underline: s.underline,
-                                color: s.color,
-                                font_size_pt: s.font_size_pt,
-                                hyperlink: s.hyperlink.clone(),
-                            })
-                            .collect(),
-                    });
+                    pkg.paragraphs
+                        .push(Self::paragraph_to_plain(p, &mut num_idx));
                 }
-                DocBlock::Table(t) => pkg.tables.push(t.rows.clone()),
+                DocBlock::Table(t) => {
+                    num_idx = 0;
+                    pkg.tables.push(t.rows.clone());
+                }
                 DocBlock::Image(img) => {
+                    num_idx = 0;
                     pkg.paragraphs
                         .push(PlainParagraph::body(format!("[Image: {}]", img.caption)));
                 }
                 DocBlock::Chart(c) => {
+                    num_idx = 0;
                     pkg.paragraphs
                         .push(PlainParagraph::body(format!("[Chart: {}]", c.title)));
                 }
-                DocBlock::PageBreak => pkg.paragraphs.push(PlainParagraph::body("---")),
+                DocBlock::PageBreak => {
+                    num_idx = 0;
+                    pkg.paragraphs.push(PlainParagraph::body("---"));
+                }
             }
         }
         pkg
     }
 
+    /// Exports all blocks (including flattened table rows in order) for ODT/RTF/TXT export.
     pub fn to_plain_paragraphs(&self) -> Vec<PlainParagraph> {
-        self.to_docx_package().paragraphs
+        let mut out = Vec::new();
+        let mut num_idx = 0usize;
+        for b in &self.blocks {
+            match b {
+                DocBlock::Paragraph(p) => {
+                    out.push(Self::paragraph_to_plain(p, &mut num_idx));
+                }
+                DocBlock::Table(t) => {
+                    num_idx = 0;
+                    for (ri, row) in t.rows.iter().enumerate() {
+                        let mut p = PlainParagraph::body(row.join(" | "));
+                        p.bold = t.header_row && ri == 0;
+                        out.push(p);
+                    }
+                }
+                DocBlock::Image(img) => {
+                    num_idx = 0;
+                    out.push(PlainParagraph::body(format!("[Image: {}]", img.caption)));
+                }
+                DocBlock::Chart(c) => {
+                    num_idx = 0;
+                    out.push(PlainParagraph::body(format!("[Chart: {}]", c.title)));
+                }
+                DocBlock::PageBreak => {
+                    num_idx = 0;
+                    out.push(PlainParagraph::body("---"));
+                }
+            }
+        }
+        out
     }
 
-    pub fn from_docx_package(fallback_title: &str, pkg: RichDocPackage) -> Self {
+    /// Converts a `RichDocPackage` into a `Document` and also returns any package import warnings.
+    pub fn from_docx_package_with_warnings(
+        fallback_title: &str,
+        pkg: RichDocPackage,
+    ) -> (Self, Vec<String>) {
+        let warnings = pkg.warnings;
         let mut doc = Self::new(pkg.title.as_deref().unwrap_or(fallback_title));
         if let Some(a) = pkg.author {
             doc.author = a;
@@ -750,25 +934,33 @@ impl Document {
             .paragraphs
             .into_iter()
             .map(|p| {
+                let mut text = p.text;
+                let mut runs = p.runs;
                 let style = if p.is_list_item {
-                    ParagraphStyle::BulletItem
+                    if let Some((prefix_len, stripped)) = strip_numbered_prefix(&text) {
+                        text = stripped.to_string();
+                        trim_leading_bytes_from_runs(&mut runs, prefix_len);
+                        ParagraphStyle::NumberedItem
+                    } else {
+                        ParagraphStyle::BulletItem
+                    }
                 } else {
                     match p.heading_level {
+                        Some(0) => ParagraphStyle::Title,
                         Some(1) => ParagraphStyle::Heading1,
                         Some(2) => ParagraphStyle::Heading2,
                         Some(3) => ParagraphStyle::Heading3,
                         _ => ParagraphStyle::Normal,
                     }
                 };
-                let mut para = Paragraph::new(p.text, style);
+                let mut para = Paragraph::new(text, style);
                 para.bold = p.bold || para.bold;
-                para.italic = p.italic;
+                para.italic = p.italic || para.italic;
                 para.underline = p.underline;
                 if let Some(al) = &p.align {
                     para.align = TextAlign::from_ooxml(al);
                 }
-                para.spans = p
-                    .runs
+                para.spans = runs
                     .into_iter()
                     .map(|r| TextSpan {
                         text: r.text,
@@ -780,6 +972,7 @@ impl Document {
                         hyperlink: r.hyperlink,
                     })
                     .collect();
+                para.sync_text_from_spans();
                 DocBlock::Paragraph(para)
             })
             .collect();
@@ -795,7 +988,11 @@ impl Document {
                 ParagraphStyle::Normal,
             )));
         }
-        doc
+        (doc, warnings)
+    }
+
+    pub fn from_docx_package(fallback_title: &str, pkg: RichDocPackage) -> Self {
+        Self::from_docx_package_with_warnings(fallback_title, pkg).0
     }
 
     pub fn from_plain_paragraphs(title: &str, paras: Vec<PlainParagraph>) -> Self {
@@ -812,8 +1009,18 @@ impl Document {
         export_docx_package(&self.to_docx_package())
     }
 
+    pub fn import_docx_bytes_with_warnings(
+        title: &str,
+        bytes: &[u8],
+    ) -> Result<(Self, Vec<String>)> {
+        Ok(Self::from_docx_package_with_warnings(
+            title,
+            import_docx_package(bytes)?,
+        ))
+    }
+
     pub fn import_docx_bytes(title: &str, bytes: &[u8]) -> Result<Self> {
-        Ok(Self::from_docx_package(title, import_docx_package(bytes)?))
+        Ok(Self::import_docx_bytes_with_warnings(title, bytes)?.0)
     }
 
     pub fn export_odt_bytes(&self) -> Result<Vec<u8>> {
@@ -847,110 +1054,268 @@ impl Document {
         }
         let content_w = (w - self.margins.left_pt - self.margins.right_pt).max(100.0);
         let bottom_limit = h - self.margins.bottom_pt - 24.0;
+        let top_y = self.margins.top_pt;
+        let left_x = self.margins.left_pt;
 
         let mut pages = Vec::new();
         let mut page = PdfPage::new(w, h);
-        let mut y = self.margins.top_pt;
+        let mut y = top_y;
         let mut num_idx = 0usize;
 
         for block in &self.blocks {
             match block {
                 DocBlock::PageBreak => {
+                    num_idx = 0;
                     pages.push(page);
                     page = PdfPage::new(w, h);
-                    y = self.margins.top_pt;
+                    y = top_y;
                 }
                 DocBlock::Paragraph(p) => {
-                    if y > bottom_limit - p.font_size_pt * 2.0 {
-                        pages.push(page);
-                        page = PdfPage::new(w, h);
-                        y = self.margins.top_pt;
-                    }
-                    let font = if p.style == ParagraphStyle::Code {
-                        PdfFont::Courier
-                    } else if p.bold {
-                        PdfFont::HelveticaBold
-                    } else if p.italic {
-                        PdfFont::HelveticaOblique
-                    } else {
-                        PdfFont::Helvetica
-                    };
-                    let txt = p.effective_text();
-                    let display_text = match p.style {
+                    let is_heading = p.style.heading_level().is_some();
+                    let prefix = match p.style {
                         ParagraphStyle::BulletItem => {
                             num_idx = 0;
-                            format!("* {txt}")
+                            "* ".to_string()
                         }
                         ParagraphStyle::NumberedItem => {
                             num_idx += 1;
-                            format!("{num_idx}. {txt}")
+                            format!("{num_idx}. ")
                         }
                         _ => {
                             num_idx = 0;
-                            txt
+                            String::new()
                         }
                     };
-                    y = page.draw_wrapped_text(
-                        &display_text,
-                        self.margins.left_pt,
-                        y,
-                        content_w,
-                        font,
-                        p.font_size_pt,
-                        p.line_spacing,
-                        p.color,
-                    );
-                    y += p.space_after_pt;
+                    let base_family = if p.style == ParagraphStyle::Code {
+                        "Courier"
+                    } else {
+                        p.font_family.as_str()
+                    };
+                    let base_font = resolve_pdf_font(base_family, p.bold, p.italic);
+                    let base_size = if p.font_size_pt.is_finite() && p.font_size_pt > 0.0 {
+                        p.font_size_pt
+                    } else {
+                        11.0
+                    };
+                    let line_spacing = if p.line_spacing.is_finite() && p.line_spacing > 0.5 {
+                        p.line_spacing
+                    } else {
+                        1.35
+                    };
+
+                    let mut fragments: Vec<StyledFragment> = Vec::new();
+                    if !prefix.is_empty() {
+                        fragments.push(StyledFragment {
+                            text: prefix,
+                            font: base_font,
+                            size_pt: base_size,
+                            color: p.color,
+                            underline: p.underline,
+                            strikethrough: p.strikethrough,
+                        });
+                    }
+                    if !p.spans.is_empty() {
+                        for sp in &p.spans {
+                            let sp_font = resolve_pdf_font(
+                                base_family,
+                                sp.bold || p.bold,
+                                sp.italic || p.italic,
+                            );
+                            let sp_size = sp
+                                .font_size_pt
+                                .filter(|s| s.is_finite() && *s > 0.0)
+                                .unwrap_or(base_size);
+                            fragments.push(StyledFragment {
+                                text: sp.text.clone(),
+                                font: sp_font,
+                                size_pt: sp_size,
+                                color: sp.color.unwrap_or(p.color),
+                                underline: sp.underline || p.underline,
+                                strikethrough: p.strikethrough,
+                            });
+                        }
+                    } else {
+                        fragments.push(StyledFragment {
+                            text: p.effective_text(),
+                            font: base_font,
+                            size_pt: base_size,
+                            color: p.color,
+                            underline: p.underline,
+                            strikethrough: p.strikethrough,
+                        });
+                    }
+
+                    let lines = wrap_styled_fragments(&fragments, content_w, base_size);
+                    let max_line_step = lines
+                        .iter()
+                        .map(|l| l.max_size_pt * line_spacing)
+                        .fold(base_size * line_spacing, f32::max);
+                    // Keep headings paired with at least one following line when space is tight.
+                    if is_heading && y + max_line_step * 2.0 > bottom_limit && y > top_y {
+                        pages.push(page);
+                        page = PdfPage::new(w, h);
+                        y = top_y;
+                    }
+
+                    for laid in lines {
+                        let line_step = laid.max_size_pt * line_spacing;
+                        if y + line_step > bottom_limit && y > top_y {
+                            pages.push(page);
+                            page = PdfPage::new(w, h);
+                            y = top_y;
+                        }
+                        draw_styled_line(&mut page, &laid, left_x, y, content_w, p.align);
+                        y += line_step;
+                    }
+                    y += p.space_after_pt.max(0.0);
                 }
                 DocBlock::Table(t) => {
                     num_idx = 0;
-                    let cols = t.rows.first().map(|r| r.len()).unwrap_or(1).max(1);
+                    if t.rows.is_empty() {
+                        continue;
+                    }
+                    let cols = t.rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
                     let cw = content_w / cols as f32;
-                    y = page.draw_table(
-                        self.margins.left_pt,
-                        y,
-                        &vec![cw; cols],
-                        &t.rows,
-                        t.header_row,
-                        9.5,
-                    );
+                    let col_widths = vec![cw; cols];
+                    let fs = 9.5f32;
+                    let row_h = fs + 10.0;
+                    let mut row_cursor = 0usize;
+
+                    // Ensure at least header + 1 row fit before starting on current page.
+                    let min_rows = if t.header_row && t.rows.len() > 1 {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    if y + row_h * min_rows > bottom_limit && y > top_y {
+                        pages.push(page);
+                        page = PdfPage::new(w, h);
+                        y = top_y;
+                    }
+
+                    while row_cursor < t.rows.len() {
+                        let avail_h = (bottom_limit - y).max(0.0);
+                        let fit = (avail_h / row_h).floor().max(0.0) as usize;
+                        if (fit == 0 || (t.header_row && row_cursor > 0 && fit < 2)) && y > top_y {
+                            pages.push(page);
+                            page = PdfPage::new(w, h);
+                            y = top_y;
+                            continue;
+                        }
+                        if t.header_row && row_cursor > 0 {
+                            let take = fit.saturating_sub(1).max(1).min(t.rows.len() - row_cursor);
+                            let mut chunk = Vec::with_capacity(take + 1);
+                            chunk.push(t.rows[0].clone());
+                            chunk.extend(t.rows[row_cursor..row_cursor + take].iter().cloned());
+                            y = page.draw_table(left_x, y, &col_widths, &chunk, true, fs);
+                            row_cursor += take;
+                        } else {
+                            let take = fit.max(1).min(t.rows.len() - row_cursor);
+                            y = page.draw_table(
+                                left_x,
+                                y,
+                                &col_widths,
+                                &t.rows[row_cursor..row_cursor + take],
+                                t.header_row && row_cursor == 0,
+                                fs,
+                            );
+                            row_cursor += take;
+                        }
+                        if row_cursor < t.rows.len() && fit == 0 {
+                            pages.push(page);
+                            page = PdfPage::new(w, h);
+                            y = top_y;
+                        }
+                    }
                     y += 10.0;
                 }
                 DocBlock::Chart(spec) => {
-                    if y + 170.0 > bottom_limit {
+                    num_idx = 0;
+                    if y + 174.0 > bottom_limit && y > top_y {
                         pages.push(page);
                         page = PdfPage::new(w, h);
-                        y = self.margins.top_pt;
+                        y = top_y;
                     }
-                    page.draw_chart(spec, self.margins.left_pt, y, content_w.min(460.0), 160.0);
+                    page.draw_chart(spec, left_x, y, content_w.min(460.0), 160.0);
                     y += 174.0;
                 }
                 DocBlock::Image(img) => {
+                    num_idx = 0;
+                    let img_h = img.height_pt.clamp(24.0, 180.0);
+                    if y + img_h + 12.0 > bottom_limit && y > top_y {
+                        pages.push(page);
+                        page = PdfPage::new(w, h);
+                        y = top_y;
+                    }
                     page.stroke_rect(
-                        self.margins.left_pt,
+                        left_x,
                         y,
-                        img.width_pt.min(content_w),
-                        img.height_pt.min(180.0),
+                        img.width_pt.clamp(24.0, content_w),
+                        img_h,
                         ColorRgba::rgb(160, 170, 180),
                         0.75,
                     );
                     page.draw_text(
                         &format!("[Image: {}]", img.caption),
-                        self.margins.left_pt + 8.0,
+                        left_x + 8.0,
                         y + 8.0,
                         PdfFont::HelveticaOblique,
                         9.0,
                         ColorRgba::rgb(100, 110, 120),
                     );
-                    y += img.height_pt.min(180.0) + 12.0;
+                    y += img_h + 12.0;
+                }
+            }
+        }
+
+        if !self.footnotes.is_empty() {
+            let fn_header_h = 18.0f32;
+            if y + fn_header_h + 14.0 > bottom_limit && y > top_y {
+                pages.push(page);
+                page = PdfPage::new(w, h);
+                y = top_y;
+            }
+            y += 8.0;
+            page.draw_line(
+                left_x,
+                y,
+                left_x + (content_w * 0.35).min(180.0),
+                y,
+                ColorRgba::rgb(180, 188, 198),
+                0.5,
+            );
+            y += 6.0;
+            for note in &self.footnotes {
+                let text = format!("{}. {}", note.number, note.text);
+                let frags = [StyledFragment {
+                    text,
+                    font: PdfFont::Helvetica,
+                    size_pt: 8.5,
+                    color: ColorRgba::rgb(71, 85, 105),
+                    underline: false,
+                    strikethrough: false,
+                }];
+                for laid in wrap_styled_fragments(&frags, content_w, 8.5) {
+                    let step = laid.max_size_pt * 1.25;
+                    if y + step > bottom_limit && y > top_y {
+                        pages.push(page);
+                        page = PdfPage::new(w, h);
+                        y = top_y;
+                    }
+                    draw_styled_line(&mut page, &laid, left_x, y, content_w, TextAlign::Left);
+                    y += step;
                 }
             }
         }
         pages.push(page);
 
         let total = pages.len();
+        let stats = self.stats();
         let mut pdf = PdfDocument::new(&self.title);
         pdf.author = self.author.clone();
+        pdf.set_subject(format!("{} — {} words", self.title, stats.words));
+        pdf.set_keywords("vellum, document, offline, write");
+        pdf.set_creator("Vellum Write");
         for (i, mut p) in pages.into_iter().enumerate() {
             if self.show_page_numbers
                 || !self.header_text.is_empty()
@@ -964,9 +1329,356 @@ impl Document {
     }
 }
 
-/// Compact embedded English spellchecker with Levenshtein suggestions.
+fn replace_matches(text: &str, matches: &[(usize, usize)], replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for &(s, e) in matches {
+        out.push_str(&text[last..s]);
+        out.push_str(replacement);
+        last = e;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+fn strip_numbered_prefix(text: &str) -> Option<(usize, &str)> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i + 1 >= bytes.len() {
+        return None;
+    }
+    if (bytes[i] == b'.' || bytes[i] == b')') && bytes[i + 1] == b' ' {
+        let len = i + 2;
+        Some((len, &text[len..]))
+    } else {
+        None
+    }
+}
+
+fn trim_leading_bytes_from_runs(runs: &mut Vec<RichRun>, mut to_trim: usize) {
+    while to_trim > 0 && !runs.is_empty() {
+        let run_len = runs[0].text.len();
+        if run_len <= to_trim {
+            to_trim -= run_len;
+            runs.remove(0);
+        } else {
+            let mut cut = to_trim;
+            while cut < run_len && !runs[0].text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            runs[0].text = runs[0].text[cut..].to_string();
+            break;
+        }
+    }
+}
+
+fn resolve_pdf_font(family: &str, bold: bool, italic: bool) -> PdfFont {
+    let lower = family.to_ascii_lowercase();
+    if lower.contains("courier") || lower.contains("mono") {
+        if bold {
+            PdfFont::CourierBold
+        } else if italic {
+            PdfFont::CourierOblique
+        } else {
+            PdfFont::Courier
+        }
+    } else if lower.contains("times") || lower.contains("serif") {
+        match (bold, italic) {
+            (true, true) => PdfFont::TimesBoldItalic,
+            (true, false) => PdfFont::TimesBold,
+            (false, true) => PdfFont::TimesItalic,
+            (false, false) => PdfFont::TimesRoman,
+        }
+    } else {
+        match (bold, italic) {
+            (true, true) => PdfFont::HelveticaBoldOblique,
+            (true, false) => PdfFont::HelveticaBold,
+            (false, true) => PdfFont::HelveticaOblique,
+            (false, false) => PdfFont::Helvetica,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StyledFragment {
+    text: String,
+    font: PdfFont,
+    size_pt: f32,
+    color: ColorRgba,
+    underline: bool,
+    strikethrough: bool,
+}
+
+struct StyledLine {
+    fragments: Vec<StyledFragment>,
+    width_pt: f32,
+    max_size_pt: f32,
+    ends_paragraph: bool,
+}
+
+fn split_fragment_to_width(
+    frag: &StyledFragment,
+    max_w: f32,
+) -> (StyledFragment, Option<StyledFragment>) {
+    let mut end = 0usize;
+    let mut acc = 0.0f32;
+    for (idx, ch) in frag.text.char_indices() {
+        let mut buf = [0u8; 4];
+        let cw = vellum_pdf::estimate_text_width(ch.encode_utf8(&mut buf), frag.font, frag.size_pt);
+        if end > 0 && acc + cw > max_w {
+            break;
+        }
+        acc += cw;
+        end = idx + ch.len_utf8();
+    }
+    if end == 0 || end >= frag.text.len() {
+        return (frag.clone(), None);
+    }
+    let (left, right) = frag.text.split_at(end);
+    (
+        StyledFragment {
+            text: left.to_string(),
+            ..frag.clone()
+        },
+        Some(StyledFragment {
+            text: right.to_string(),
+            ..frag.clone()
+        }),
+    )
+}
+
+fn merge_fragment(line: &mut Vec<StyledFragment>, frag: StyledFragment) {
+    if let Some(last) = line.last_mut()
+        && last.font == frag.font
+        && (last.size_pt - frag.size_pt).abs() < 0.01
+        && last.color == frag.color
+        && last.underline == frag.underline
+        && last.strikethrough == frag.strikethrough
+    {
+        last.text.push_str(&frag.text);
+        return;
+    }
+    line.push(frag);
+}
+
+fn wrap_styled_fragments(
+    fragments: &[StyledFragment],
+    max_width_pt: f32,
+    default_size_pt: f32,
+) -> Vec<StyledLine> {
+    let effective_max = max_width_pt.max(default_size_pt.max(8.0));
+    let mut tokens: Vec<StyledFragment> = Vec::new();
+    for f in fragments {
+        let mut start = 0usize;
+        let bytes = f.text.as_bytes();
+        while start < bytes.len() {
+            if bytes[start] == b'\n' {
+                tokens.push(StyledFragment {
+                    text: "\n".to_string(),
+                    ..f.clone()
+                });
+                start += 1;
+            } else if bytes[start].is_ascii_whitespace() {
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() && bytes[end] != b'\n' {
+                    end += 1;
+                }
+                tokens.push(StyledFragment {
+                    text: f.text[start..end].to_string(),
+                    ..f.clone()
+                });
+                start = end;
+            } else {
+                let mut end = start;
+                while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                tokens.push(StyledFragment {
+                    text: f.text[start..end].to_string(),
+                    ..f.clone()
+                });
+                start = end;
+            }
+        }
+    }
+
+    let mut lines: Vec<StyledLine> = Vec::new();
+    let mut cur: Vec<StyledFragment> = Vec::new();
+    let mut cur_w = 0.0f32;
+    let mut cur_max_sz = default_size_pt;
+    let mut pending_ws: Vec<StyledFragment> = Vec::new();
+
+    let flush_line = |lines: &mut Vec<StyledLine>,
+                      cur: &mut Vec<StyledFragment>,
+                      cur_w: &mut f32,
+                      cur_max_sz: &mut f32,
+                      ends_paragraph: bool| {
+        lines.push(StyledLine {
+            fragments: std::mem::take(cur),
+            width_pt: *cur_w,
+            max_size_pt: *cur_max_sz,
+            ends_paragraph,
+        });
+        *cur_w = 0.0;
+        *cur_max_sz = default_size_pt;
+    };
+
+    for tok in tokens {
+        if tok.text == "\n" {
+            pending_ws.clear();
+            flush_line(&mut lines, &mut cur, &mut cur_w, &mut cur_max_sz, true);
+            continue;
+        }
+        if tok.text.chars().all(|c| c.is_whitespace()) {
+            if !cur.is_empty() {
+                pending_ws.push(tok);
+            }
+            continue;
+        }
+
+        let ws_w: f32 = pending_ws
+            .iter()
+            .map(|w| vellum_pdf::estimate_text_width(&w.text, w.font, w.size_pt))
+            .sum();
+        let tok_w = vellum_pdf::estimate_text_width(&tok.text, tok.font, tok.size_pt);
+
+        if !cur.is_empty() && cur_w + ws_w + tok_w > effective_max {
+            pending_ws.clear();
+            flush_line(&mut lines, &mut cur, &mut cur_w, &mut cur_max_sz, false);
+        }
+
+        if !cur.is_empty() && !pending_ws.is_empty() {
+            for ws in pending_ws.drain(..) {
+                let w = vellum_pdf::estimate_text_width(&ws.text, ws.font, ws.size_pt);
+                cur_w += w;
+                cur_max_sz = cur_max_sz.max(ws.size_pt);
+                merge_fragment(&mut cur, ws);
+            }
+        } else {
+            pending_ws.clear();
+        }
+
+        if tok_w <= effective_max {
+            cur_w += tok_w;
+            cur_max_sz = cur_max_sz.max(tok.size_pt);
+            merge_fragment(&mut cur, tok);
+        } else {
+            let mut rem = Some(tok);
+            while let Some(part) = rem {
+                let avail = (effective_max - cur_w).max(part.size_pt * 0.6);
+                let (head, tail) = split_fragment_to_width(&part, avail);
+                let hw = vellum_pdf::estimate_text_width(&head.text, head.font, head.size_pt);
+                cur_w += hw;
+                cur_max_sz = cur_max_sz.max(head.size_pt);
+                merge_fragment(&mut cur, head);
+                if tail.is_some() {
+                    flush_line(&mut lines, &mut cur, &mut cur_w, &mut cur_max_sz, false);
+                }
+                rem = tail;
+            }
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        flush_line(&mut lines, &mut cur, &mut cur_w, &mut cur_max_sz, true);
+    }
+    lines
+}
+
+fn draw_styled_line(
+    page: &mut PdfPage,
+    line: &StyledLine,
+    left_x: f32,
+    y_top: f32,
+    content_w: f32,
+    align: TextAlign,
+) {
+    if line.fragments.is_empty() {
+        return;
+    }
+
+    if align == TextAlign::Justify && !line.ends_paragraph && line.width_pt < content_w {
+        let mut word_pieces: Vec<StyledFragment> = Vec::new();
+        let mut words_total_w = 0.0f32;
+        for f in &line.fragments {
+            let mut start = 0usize;
+            let bytes = f.text.as_bytes();
+            while start < bytes.len() {
+                if bytes[start].is_ascii_whitespace() {
+                    start += 1;
+                    continue;
+                }
+                let mut end = start;
+                while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                let piece = StyledFragment {
+                    text: f.text[start..end].to_string(),
+                    ..f.clone()
+                };
+                words_total_w +=
+                    vellum_pdf::estimate_text_width(&piece.text, piece.font, piece.size_pt);
+                word_pieces.push(piece);
+                start = end;
+            }
+        }
+        if word_pieces.len() >= 2 {
+            let gap = ((content_w - words_total_w) / (word_pieces.len() - 1) as f32).max(0.0);
+            let mut cx = left_x;
+            for piece in &word_pieces {
+                let pw = vellum_pdf::estimate_text_width(&piece.text, piece.font, piece.size_pt);
+                page.draw_text(
+                    &piece.text,
+                    cx,
+                    y_top,
+                    piece.font,
+                    piece.size_pt,
+                    piece.color,
+                );
+                let deco_w = (piece.size_pt * 0.06).clamp(0.5, 1.5);
+                if piece.underline {
+                    let uy = y_top + piece.size_pt * 1.05;
+                    page.draw_line(cx, uy, cx + pw, uy, piece.color, deco_w);
+                }
+                if piece.strikethrough {
+                    let sy = y_top + piece.size_pt * 0.58;
+                    page.draw_line(cx, sy, cx + pw, sy, piece.color, deco_w);
+                }
+                cx += pw + gap;
+            }
+            return;
+        }
+    }
+
+    let mut cx = match align {
+        TextAlign::Left | TextAlign::Justify => left_x,
+        TextAlign::Center => left_x + (content_w - line.width_pt).max(0.0) * 0.5,
+        TextAlign::Right => left_x + (content_w - line.width_pt).max(0.0),
+    };
+    for frag in &line.fragments {
+        let fw = vellum_pdf::estimate_text_width(&frag.text, frag.font, frag.size_pt);
+        page.draw_text(&frag.text, cx, y_top, frag.font, frag.size_pt, frag.color);
+        let deco_w = (frag.size_pt * 0.06).clamp(0.5, 1.5);
+        if frag.underline {
+            let uy = y_top + frag.size_pt * 1.05;
+            page.draw_line(cx, uy, cx + fw, uy, frag.color, deco_w);
+        }
+        if frag.strikethrough {
+            let sy = y_top + frag.size_pt * 0.58;
+            page.draw_line(cx, sy, cx + fw, sy, frag.color, deco_w);
+        }
+        cx += fw;
+    }
+}
+
+/// Compact embedded English spellchecker with Levenshtein suggestions,
+/// contraction/possessive handling, and user/ignored dictionaries.
 pub struct SpellChecker {
     dict: HashSet<&'static str>,
+    custom_words: HashSet<String>,
+    ignored_words: HashSet<String>,
 }
 
 impl Default for SpellChecker {
@@ -1438,41 +2150,157 @@ impl SpellChecker {
             "you",
             "your",
             "zero",
+            "could",
+            "fail",
+            "just",
+            "should",
+            "think",
+            "would",
+            "wrong",
             "zip",
+            "aren't",
+            "can't",
+            "couldn't",
+            "didn't",
+            "doesn't",
+            "don't",
+            "hadn't",
+            "hasn't",
+            "haven't",
+            "he'd",
+            "he'll",
+            "he's",
+            "i'd",
+            "i'll",
+            "i'm",
+            "i've",
+            "isn't",
+            "it'd",
+            "it'll",
+            "it's",
+            "let's",
+            "mustn't",
+            "she'd",
+            "she'll",
+            "she's",
+            "shouldn't",
+            "that's",
+            "there's",
+            "they'd",
+            "they'll",
+            "they're",
+            "they've",
+            "wasn't",
+            "we'd",
+            "we'll",
+            "we're",
+            "we've",
+            "weren't",
+            "what's",
+            "where's",
+            "who's",
+            "won't",
+            "wouldn't",
+            "you'd",
+            "you'll",
+            "you're",
+            "you've",
         ];
         Self {
             dict: WORDS.iter().copied().collect(),
+            custom_words: HashSet::new(),
+            ignored_words: HashSet::new(),
         }
     }
 
+    fn normalize_word(word: &str) -> String {
+        word.replace('\u{2019}', "'")
+            .trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'')
+            .to_lowercase()
+    }
+
+    pub fn add_custom_word(&mut self, word: impl Into<String>) {
+        let norm = Self::normalize_word(&word.into());
+        if !norm.is_empty() {
+            self.ignored_words.remove(&norm);
+            self.custom_words.insert(norm);
+        }
+    }
+
+    pub fn ignore_word(&mut self, word: impl Into<String>) {
+        let norm = Self::normalize_word(&word.into());
+        if !norm.is_empty() {
+            self.ignored_words.insert(norm);
+        }
+    }
+
+    pub fn custom_words(&self) -> &HashSet<String> {
+        &self.custom_words
+    }
+
+    fn contains_stem(&self, stem: &str, extra_custom: Option<&HashSet<String>>) -> bool {
+        self.dict.contains(stem)
+            || self.custom_words.contains(stem)
+            || self.ignored_words.contains(stem)
+            || extra_custom.is_some_and(|c| c.contains(stem))
+    }
+
+    pub fn is_correct_with_custom(&self, word: &str, custom: &HashSet<String>) -> bool {
+        let clean = Self::normalize_word(word);
+        let stripped = clean.trim_matches('\'');
+        if stripped.len() <= 1 {
+            return true;
+        }
+        if self.contains_stem(stripped, Some(custom)) {
+            return true;
+        }
+        if let Some(stem) = stripped.strip_suffix("'s")
+            && (stem.len() <= 1 || self.contains_stem(stem, Some(custom)))
+        {
+            return true;
+        }
+        false
+    }
+
     pub fn is_correct(&self, word: &str) -> bool {
-        let clean: String = word
-            .chars()
-            .filter(|c| c.is_ascii_alphabetic())
-            .collect::<String>()
-            .to_lowercase();
-        clean.len() <= 1 || self.dict.contains(clean.as_str())
+        let clean = Self::normalize_word(word);
+        let stripped = clean.trim_matches('\'');
+        if stripped.len() <= 1 {
+            return true;
+        }
+        if self.contains_stem(stripped, None) {
+            return true;
+        }
+        if let Some(stem) = stripped.strip_suffix("'s")
+            && (stem.len() <= 1 || self.contains_stem(stem, None))
+        {
+            return true;
+        }
+        false
     }
 
     pub fn suggestions(&self, word: &str, max: usize) -> Vec<String> {
-        let target = word.to_lowercase();
-        let mut candidates: Vec<(usize, &str)> = self
+        let target = Self::normalize_word(word);
+        let mut candidates: Vec<(usize, String)> = self
             .dict
             .iter()
             .copied()
-            .map(|w| (levenshtein(&target, w), w))
+            .map(|w| (levenshtein(&target, w), w.to_string()))
+            .chain(
+                self.custom_words
+                    .iter()
+                    .map(|w| (levenshtein(&target, w), w.clone())),
+            )
             .filter(|(d, _)| *d <= 2)
             .collect();
-        candidates.sort_by_key(|&(d, w)| (d, w));
-        candidates
-            .into_iter()
-            .take(max)
-            .map(|(_, w)| w.to_string())
-            .collect()
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.dedup_by(|a, b| a.1 == b.1);
+        candidates.into_iter().take(max).map(|(_, w)| w).collect()
     }
 
     pub fn find_misspelled<'a>(&self, text: &'a str) -> Vec<&'a str> {
-        text.split(|c: char| !c.is_ascii_alphabetic() && c != '\'')
+        text.split(|c: char| !c.is_ascii_alphabetic() && c != '\'' && c != '\u{2019}')
+            .map(|w| w.trim_matches(|c: char| c == '\'' || c == '\u{2019}'))
             .filter(|w| w.len() > 2 && !self.is_correct(w))
             .collect()
     }
@@ -1495,11 +2323,17 @@ mod tests {
 
         letter.add_comment(1, "Verify greeting");
         assert_eq!(letter.comments.len(), 1);
+        letter.blocks[0] = DocBlock::Paragraph(Paragraph::new("New", ParagraphStyle::Normal));
         letter.record_revision(0, "Old".into(), "New".into());
         assert_eq!(letter.revisions.len(), 1);
         let rev_id = letter.revisions[0].id;
         letter.reject_revision(rev_id);
         assert_eq!(letter.revisions[0].accepted, Some(false));
+        if let DocBlock::Paragraph(p) = &letter.blocks[0] {
+            assert_eq!(p.text, "Old");
+        } else {
+            panic!("expected paragraph");
+        }
 
         letter.blocks.push(DocBlock::Paragraph(Paragraph::new(
             "the the quick  brown fox",
@@ -1514,9 +2348,375 @@ mod tests {
     }
 
     #[test]
-    fn spellchecker_suggestions() {
-        let sc = SpellChecker::new();
+    fn text_and_spans_stay_synced_in_find_replace_and_set_text() {
+        let mut doc = Document::new("Spans");
+        let mut p = Paragraph::new("stale raw text", ParagraphStyle::Normal);
+        p.spans = vec![
+            TextSpan {
+                text: "Hello ".into(),
+                bold: true,
+                italic: false,
+                underline: false,
+                color: Some(ColorRgba::ACCENT_BLUE),
+                font_size_pt: None,
+                hyperlink: None,
+            },
+            TextSpan {
+                text: "World!".into(),
+                bold: false,
+                italic: true,
+                underline: false,
+                color: None,
+                font_size_pt: None,
+                hyperlink: None,
+            },
+        ];
+        doc.blocks = vec![DocBlock::Paragraph(p)];
+
+        assert_eq!(doc.find("World", false).len(), 1);
+        assert!(doc.find("stale", false).is_empty());
+
+        // Within-span replacement preserves inline formatting and syncs p.text.
+        assert_eq!(doc.replace_all("World", "Vellum", false), 1);
+        if let DocBlock::Paragraph(para) = &doc.blocks[0] {
+            assert_eq!(para.text, "Hello Vellum!");
+            assert_eq!(para.effective_text(), "Hello Vellum!");
+            assert_eq!(para.spans.len(), 2);
+            assert!(para.spans[0].bold);
+            assert!(para.spans[1].italic);
+        }
+
+        // Cross-span replacement flattens cleanly with no desync.
+        assert_eq!(doc.replace_all("Hello Vellum", "Hi Rust", true), 1);
+        if let DocBlock::Paragraph(para) = &doc.blocks[0] {
+            assert_eq!(para.text, "Hi Rust!");
+            assert_eq!(para.effective_text(), "Hi Rust!");
+            assert!(para.spans.is_empty());
+        }
+
+        if let DocBlock::Paragraph(para) = &mut doc.blocks[0] {
+            para.spans.push(TextSpan::plain("extra"));
+            para.set_text("Reset".into());
+            assert_eq!(para.text, "Reset");
+            assert_eq!(para.effective_text(), "Reset");
+            assert!(para.spans.is_empty());
+        }
+    }
+
+    #[test]
+    fn docx_warnings_title_lists_and_plain_table_export() {
+        let mut pkg = RichDocPackage {
+            title: Some("Imported".into()),
+            warnings: vec!["Comments skipped".into(), "Media skipped".into()],
+            ..Default::default()
+        };
+        pkg.paragraphs.push(PlainParagraph {
+            text: "Doc Title".into(),
+            heading_level: Some(0),
+            bold: true,
+            italic: false,
+            underline: false,
+            align: None,
+            is_list_item: false,
+            runs: Vec::new(),
+        });
+        let (doc, warnings) = Document::from_docx_package_with_warnings("Fallback", pkg);
+        assert_eq!(warnings.len(), 2);
+        if let DocBlock::Paragraph(p) = &doc.blocks[0] {
+            assert_eq!(p.style, ParagraphStyle::Title);
+        } else {
+            panic!("expected title paragraph");
+        }
+
+        // Roundtrip Title, BulletItem, NumberedItem, and styled spans through DOCX.
+        let mut rich = Document::new("Roundtrip");
+        let mut spanned = Paragraph::new("placeholder", ParagraphStyle::Normal);
+        spanned.spans = vec![
+            TextSpan {
+                text: "Red".into(),
+                bold: true,
+                italic: false,
+                underline: true,
+                color: Some(ColorRgba::ACCENT_ROSE),
+                font_size_pt: Some(14.0),
+                hyperlink: None,
+            },
+            TextSpan::plain(" plain"),
+        ];
+        rich.blocks = vec![
+            DocBlock::Paragraph(Paragraph::new("Main Title", ParagraphStyle::Title)),
+            DocBlock::Paragraph(Paragraph::new("Bullet one", ParagraphStyle::BulletItem)),
+            DocBlock::Paragraph(Paragraph::new("Step one", ParagraphStyle::NumberedItem)),
+            DocBlock::Paragraph(Paragraph::new("Step two", ParagraphStyle::NumberedItem)),
+            DocBlock::Paragraph(spanned),
+            DocBlock::Table(DocTable {
+                rows: vec![
+                    vec!["ColA".into(), "ColB".into()],
+                    vec!["Val1".into(), "Val2".into()],
+                ],
+                header_row: true,
+            }),
+        ];
+
+        // Plain paragraphs (used for ODT/RTF/TXT) must include flattened table rows.
+        let plain = rich.to_plain_paragraphs();
+        assert!(plain.iter().any(|p| p.text.contains("ColA | ColB")));
+        assert!(plain.iter().any(|p| p.text.contains("Val1 | Val2")));
+        assert!(rich.export_txt_string().contains("Val1 | Val2"));
+        assert!(rich.export_rtf_string().contains("Val1 | Val2"));
+
+        let docx = rich.export_docx_bytes().unwrap();
+        let back = Document::import_docx_bytes("Fallback", &docx).unwrap();
+        let styles: Vec<_> = back
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                DocBlock::Paragraph(p) => Some(p.style),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(styles[0], ParagraphStyle::Title);
+        assert_eq!(styles[1], ParagraphStyle::BulletItem);
+        assert_eq!(styles[2], ParagraphStyle::NumberedItem);
+        assert_eq!(styles[3], ParagraphStyle::NumberedItem);
+        if let DocBlock::Paragraph(p) = &back.blocks[4] {
+            assert_eq!(p.effective_text(), "Red plain");
+            assert_eq!(p.spans.len(), 2);
+            assert!(p.spans[0].bold);
+            assert!(p.spans[0].underline);
+        }
+    }
+
+    #[test]
+    fn revision_replace_kind_and_safe_reject() {
+        let mut doc = Document::new("Revs");
+        doc.blocks = vec![DocBlock::Paragraph(Paragraph::new(
+            "cat",
+            ParagraphStyle::Normal,
+        ))];
+
+        // Equal-length different content => Replace
+        doc.record_revision(0, "cat".into(), "dog".into());
+        assert_eq!(doc.revisions[0].kind, RevisionKind::Replace);
+        let id = doc.revisions[0].id;
+
+        // If paragraph moved on to later edits, reject_revision_safe must NOT clobber it.
+        if let DocBlock::Paragraph(p) = &mut doc.blocks[0] {
+            p.set_text("completely different".into());
+        }
+        assert!(!doc.reject_revision_safe(id));
+        assert_eq!(doc.revisions[0].accepted, None);
+        if let DocBlock::Paragraph(p) = &doc.blocks[0] {
+            assert_eq!(p.text, "completely different");
+        }
+
+        // When paragraph matches new_text, reject_revision_safe restores old_text.
+        if let DocBlock::Paragraph(p) = &mut doc.blocks[0] {
+            p.set_text("dog".into());
+        }
+        assert!(doc.reject_revision_safe(id));
+        assert_eq!(doc.revisions[0].accepted, Some(false));
+        if let DocBlock::Paragraph(p) = &doc.blocks[0] {
+            assert_eq!(p.text, "cat");
+        }
+
+        doc.record_revision(0, "cat".into(), "cater".into());
+        assert_eq!(doc.revisions[1].kind, RevisionKind::Insert);
+        doc.accept_revision(doc.revisions[1].id);
+        assert_eq!(doc.revisions[1].accepted, Some(true));
+
+        doc.record_revision(0, "cater".into(), "c".into());
+        assert_eq!(doc.revisions[2].kind, RevisionKind::Delete);
+    }
+
+    #[test]
+    fn pdf_renders_styles_alignment_spans_metadata_and_paginates() {
+        let mut doc = Document::new("Styled PDF");
+        doc.author = "Tester".into();
+        doc.header_text = "Header".into();
+        doc.footer_text = "Footer".into();
+
+        let mut bi = Paragraph::new("Bold Italic Center", ParagraphStyle::Normal);
+        bi.bold = true;
+        bi.italic = true;
+        bi.underline = true;
+        bi.strikethrough = true;
+        bi.align = TextAlign::Center;
+
+        let mut right = Paragraph::new("Right Aligned", ParagraphStyle::Normal);
+        right.align = TextAlign::Right;
+
+        let mut justified = Paragraph::new(
+            "Justified text with enough words to wrap across multiple lines cleanly in the generated PDF document layout.",
+            ParagraphStyle::Normal,
+        );
+        justified.align = TextAlign::Justify;
+
+        let mut spanned = Paragraph::new("unused", ParagraphStyle::Normal);
+        spanned.spans = vec![
+            TextSpan {
+                text: "Colored ".into(),
+                bold: true,
+                italic: false,
+                underline: false,
+                color: Some(ColorRgba::ACCENT_ROSE),
+                font_size_pt: Some(12.0),
+                hyperlink: None,
+            },
+            TextSpan {
+                text: "Span".into(),
+                bold: false,
+                italic: true,
+                underline: true,
+                color: Some(ColorRgba::ACCENT_BLUE),
+                font_size_pt: Some(12.0),
+                hyperlink: None,
+            },
+        ];
+
+        let mut big_rows = vec![vec!["Header A".into(), "Header B".into()]];
+        for i in 0..55 {
+            big_rows.push(vec![format!("Row {i}"), format!("Value {i}")]);
+        }
+
+        doc.blocks = vec![
+            DocBlock::Paragraph(bi),
+            DocBlock::Paragraph(right),
+            DocBlock::Paragraph(justified),
+            DocBlock::Paragraph(spanned),
+            DocBlock::Paragraph(Paragraph::new("First", ParagraphStyle::NumberedItem)),
+            DocBlock::Image(DocImage {
+                path: String::new(),
+                caption: "Reset list".into(),
+                width_pt: 200.0,
+                height_pt: 150.0,
+            }),
+            DocBlock::Paragraph(Paragraph::new("Restarted", ParagraphStyle::NumberedItem)),
+            DocBlock::Table(DocTable {
+                rows: big_rows,
+                header_row: true,
+            }),
+        ];
+        doc.footnotes.push(Footnote {
+            number: 1,
+            text: "Sample footnote".into(),
+        });
+
+        let pdf = doc.to_pdf();
+        assert!(pdf.pages.len() >= 2);
+        let bytes = pdf.to_bytes().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/Creator (Vellum Write)"));
+        assert!(text.contains("/Subject (Styled PDF"));
+        assert!(text.contains("/Keywords ("));
+        // BoldItalic uses F7 (Helvetica-BoldOblique).
+        assert!(text.contains("/F7 "));
+        // List restarted after Image => "1. Restarted" appears.
+        assert!(text.contains("(1. Restarted) Tj"));
+    }
+
+    #[test]
+    fn toc_respects_page_breaks_and_stats_handles_empty_doc() {
+        let mut empty = Document::new("Empty");
+        empty.blocks.clear();
+        let s = empty.stats();
+        assert_eq!(s.words, 0);
+        assert_eq!(s.estimated_pages, 0);
+        assert_eq!(s.reading_time_minutes, 0);
+
+        let mut blank_para = Document::new("Blank");
+        blank_para.blocks = vec![DocBlock::Paragraph(Paragraph::new(
+            "   ",
+            ParagraphStyle::Normal,
+        ))];
+        let s2 = blank_para.stats();
+        assert_eq!(s2.estimated_pages, 0);
+        assert_eq!(s2.reading_time_minutes, 0);
+
+        let mut doc = Document::new("TOC Test");
+        let long = vec!["word"; 720].join(" ");
+        doc.blocks = vec![
+            DocBlock::Paragraph(Paragraph::new("Ch 1", ParagraphStyle::Heading1)),
+            DocBlock::Paragraph(Paragraph::new(long, ParagraphStyle::Normal)),
+            DocBlock::PageBreak,
+            DocBlock::Paragraph(Paragraph::new("Ch 2", ParagraphStyle::Heading1)),
+            DocBlock::Image(DocImage {
+                path: String::new(),
+                caption: "Pic".into(),
+                width_pt: 200.0,
+                height_pt: 180.0,
+            }),
+            DocBlock::Chart(ChartSpec {
+                title: "C".into(),
+                kind: vellum_core::ChartKind::Bar,
+                series: vec![("A".into(), 1.0)],
+                accent: ColorRgba::ACCENT_BLUE,
+            }),
+        ];
+        let toc = doc.generate_toc();
+        assert_eq!(toc.len(), 2);
+        assert_eq!(toc[0].estimated_page, 1);
+        // words_seen reset on PageBreak so Ch 2 lands on page 2 (not 3).
+        assert_eq!(toc[1].estimated_page, 2);
+        assert!(doc.stats().estimated_pages >= 4);
+    }
+
+    #[test]
+    fn spellchecker_contractions_possessives_and_custom_dict() {
+        let mut sc = SpellChecker::new();
+        assert!(
+            sc.find_misspelled("I don't think it's wrong; we can't and won't fail.")
+                .is_empty()
+        );
+        assert!(sc.is_correct("don\u{2019}t"));
+        assert!(sc.is_correct("user's"));
+        assert!(!sc.is_correct("vellumxzy"));
+
+        let mut extra = HashSet::new();
+        extra.insert("vellumxzy".to_string());
+        assert!(sc.is_correct_with_custom("Vellumxzy", &extra));
+
+        sc.add_custom_word("MyTerm");
+        assert!(sc.is_correct("myterm"));
+        sc.ignore_word("IgnorMe");
+        assert!(sc.is_correct("ignorme"));
+
         let sugg = sc.suggestions("offlne", 3);
         assert!(sugg.contains(&"offline".to_string()));
+    }
+
+    #[test]
+    fn mail_merge_covers_all_fields_and_lint_strips_punctuation() {
+        let mut doc = Document::new("Report for {{NAME}}");
+        doc.header_text = "Header {{ORG}}".into();
+        doc.footer_text = "Footer {{YEAR}}".into();
+        doc.footnotes.push(Footnote {
+            number: 1,
+            text: "Prepared by {{NAME}}".into(),
+        });
+        doc.blocks = vec![
+            DocBlock::Image(DocImage {
+                path: String::new(),
+                caption: "Figure for {{ORG}}".into(),
+                width_pt: 200.0,
+                height_pt: 100.0,
+            }),
+            DocBlock::Paragraph(Paragraph::new(
+                "This is word, word. And another test test!",
+                ParagraphStyle::Normal,
+            )),
+        ];
+        let merged = doc.mail_merge(&[("NAME", "Asha"), ("ORG", "Vellum"), ("YEAR", "2026")]);
+        assert_eq!(merged.title, "Report for Asha");
+        assert_eq!(merged.header_text, "Header Vellum");
+        assert_eq!(merged.footer_text, "Footer 2026");
+        assert_eq!(merged.footnotes[0].text, "Prepared by Asha");
+        if let DocBlock::Image(img) = &merged.blocks[0] {
+            assert_eq!(img.caption, "Figure for Vellum");
+        }
+
+        let issues = doc.lint_grammar();
+        assert!(issues.iter().any(|i| i.message.contains("'word'")));
+        assert!(issues.iter().any(|i| i.message.contains("'test'")));
     }
 }
